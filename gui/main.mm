@@ -2095,6 +2095,9 @@ static void setLaunchAtLogin(bool on) {
             // + launchctl load——与 install.sh 同模式，低频操作一次密码可接受。
             NSDictionary* d = @{@"Label": @"dev.vfdpeq.gui",
                                 @"ProgramArguments": @[guiExe],
+                                // 开机自启时默认隐藏窗口，只留状态栏图标（用户要求）。
+                                // 用环境变量而不是改 ProgramArguments：argv[1] 已被 conf 路径占用。
+                                @"EnvironmentVariables": @{@"VFD_START_HIDDEN": @"1"},
                                 @"RunAtLoad": @YES, @"KeepAlive": @NO,
                                 @"ProcessType": @"Interactive"};
             NSError* werr = nil;
@@ -3097,7 +3100,19 @@ static void guiInstallHousekeeping() {
 }
 @end
 
+// 是否"隐藏启动"（开机自启时只留状态栏图标，不弹窗口）：
+//   ① LaunchAgent 里写死环境变量 VFD_START_HIDDEN=1（只影响自启，手动启动不受影响）；
+//   ② 命令行任意位置带 --hidden（方便手动复现；注意 argv[1] 已被当 conf 路径用，所以不能占用它）。
+static bool startHiddenRequested(int argc, const char** argv) {
+    const char* env = getenv("VFD_START_HIDDEN");
+    if (env && env[0] && strcmp(env, "0") != 0) return true;
+    for (int i = 1; i < argc; ++i)
+        if (argv[i] && strcmp(argv[i], "--hidden") == 0) return true;
+    return false;
+}
+
 int main(int argc, const char** argv) {
+    const bool startHidden = startHiddenRequested(argc, argv);
     peq_dbg_init("GUI");
     peq_dbg("[boot 1] dbglog init");   // debug
     // ---- 单实例保护（flock）：多实例会互杀 engine，托盘语义完全失效 ----
@@ -3188,8 +3203,16 @@ int main(int argc, const char** argv) {
         g_window = window;
         peq_dbg("[boot 6] window show");   // debug
         [window center];
-        [window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
+        if (startHidden) {
+            // 开机自启：不 orderFront、不抢焦点，只留状态栏图标（点图标即显示）。
+            // 注意 g_viewVisible=false 会让渲染整帧跳过（隐藏态 CPU 实测 0.0%）。
+            guiSetViewVisible(false);
+            peq_dbg("start hidden (login item): window not shown");
+            fprintf(stderr, "[gui] start hidden (login item)\n");
+        } else {
+            [window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
 
         peq_dbg("[boot 7] imgui init");   // debug
         IMGUI_CHECKVERSION();

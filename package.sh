@@ -6,7 +6,7 @@
 set -e
 
 BUILD=0
-VERSION="0.3.12"
+VERSION="0.3.13"
 for arg in "$@"; do
     case "$arg" in
         --build) BUILD=1 ;;

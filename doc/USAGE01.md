@@ -30,6 +30,7 @@
 |---|---|
 | $\boxed{\textsf{√ [On] Core}}$ / $\boxed{\textsf{[Off] Core}}$ | 引擎开关。On = EQ 处理中；Off = 引擎停止（声音不经 EQ 直通）。点击切换 |
 | **Device ▸ Volume ▸** | 直接调真实输出设备的音量：标题显示当前百分比，内含 **±10%**、**Mute/Unmute**、以及 **100/75/50/25/0%** 预设（带勾标）。与窗口里的 OUT 滑块是同一个音量 |
+| **开机自启** | 勾选 `Launch at Login` 后，下次登录系统时**窗口默认隐藏**，只在菜单栏留下图标；点图标即显示 |
 | **Device ▸** | 输出设备子菜单：列出全部可用输出设备，**顶部 `Running:` 行 + 当前设备前的 √ 都按引擎真实绑定显示**（掉线降级后不会错误地勾在旧设备上）；同名设备只列一条；若有待恢复设备，底部灰字 `will restore:` 提示。选择后引擎约 1 秒热切换 |
 | **√ [Enabled] Launch at login** / **[Disabled] Launch at login** | 开机自启开关。启用需一次管理员密码 |
 | **About** | 版本信息：仓库地址链接 + Debug 日志开关 |
@@ -216,4 +217,4 @@ sudo /Applications/VfdPEQ.app/Contents/Resources/scripts/uninstall.sh
 
 ---
 
-*VfdPEQ v0.3.12 · https://github.com/tk166/VfdPEQ · Issue 反馈请附 `~/.vfdpeq_gui.debug.log`*
+*VfdPEQ v0.3.13 · https://github.com/tk166/VfdPEQ · Issue 反馈请附 `~/.vfdpeq_gui.debug.log`*
