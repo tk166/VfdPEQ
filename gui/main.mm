@@ -121,6 +121,7 @@ static NSWindow* g_window = nil;                 // 导入/导出对话框的 sh
 //   ⚠️ 计时用 steady_clock，不用 ImGui::GetTime()——后者靠 NewFrame 推进，
 //      暂停时它是停的，会误判"还在活跃"。
 static MTKView*  g_mtkView     = nil;
+static double    g_shownAt     = 0.0;     // 托盘"显示窗口"的时刻（量首帧耗时用）
 static bool      g_viewVisible = true;          // 窗口在屏幕上（未隐藏、未被完全遮挡）
 static bool      g_guiFullRate = true;          // true = 动画档；false = 静默探针档
 static bool      g_needRedraw  = true;          // 脏标记：下一拍必须出图
@@ -138,22 +139,64 @@ static double wallNow() {
 }
 static void guiApplyRate() {
     if (!g_mtkView) return;
-    g_mtkView.paused = !g_viewVisible;                                      // 不可见 → 零回调
-    g_mtkView.preferredFramesPerSecond = g_guiFullRate ? kAnimFps : kIdleFps;
+    // ⚠️ 现在**完全不碰 paused**：给 MTKView.paused 赋值会停/重启 display link，
+    //    macOS 15 上这个重启就是"从隐藏恢复卡 1 秒"的另一半原因。
+    //    隐藏/遮挡一律靠"跳过帧"实现（drawInMTKView 里 !g_viewVisible / g_occluded 直接 return，
+    //    拿不到 drawable 也立刻返回）——实测隐藏态 CPU 仍为 0.0%，且没有任何 link 重启。
+    const bool wantPaused = false;   // 保留变量只为下面这行日志的语义清晰
+    // 帧率**固定** kAnimFps：运行期改 preferredFramesPerSecond 同样会重建 display link
+    // （macOS 15 上能拖到秒级）。静默档省电改为"不画 + 探针 4 Hz"，见 drawInMTKView。
+    const int  wantFps    = kAnimFps;
+    // ⚠️ 只在**真的变化**时才写。给 paused / preferredFramesPerSecond 赋值都会让 MTKView
+    //    重建 display link；实测在 macOS 15 上这个重建可以拖到秒级 ⇒ 焦点切换/遮挡抖动
+    //    会表现成"窗口卡几秒"。（macOS 26 上重建很快，所以只在 15 上暴露。）
+    if (g_mtkView.paused != wantPaused) {
+        g_mtkView.paused = wantPaused;   // 只在初次（或外部改动）时保持一致，正常路径不会触发
+    }
+    if ((int)g_mtkView.preferredFramesPerSecond != wantFps) {
+        g_mtkView.preferredFramesPerSecond = wantFps;
+        peq_dbg("render: fps -> %d", wantFps);
+    }
 }
 static void guiSetActive() {
     g_needRedraw = true;
     if (!g_guiFullRate) { g_guiFullRate = true; guiApplyRate(); }
 }
-static void guiSetIdle() {
-    if (g_guiFullRate) { g_guiFullRate = false; guiApplyRate(); }
-}
+// 遮挡状态去抖：只有"持续 400 ms 不变"才真的落地。
+// 为什么：切焦点/弹窗/其它窗口进出会连续发 occlusion 通知，每次都直接切换
+// paused ⇒ 反复重建 display link（macOS 15 上就是可见的几秒卡顿）。
+
 static void guiSetViewVisible(bool vis) {
     if (g_viewVisible == vis) { if (vis) guiSetActive(); return; }
     g_viewVisible = vis;
     guiApplyRate();
     if (vis) guiSetActive();
 }
+
+// 遮挡状态变化（去抖 400 ms）：**只影响帧率档位，不碰 paused**。
+// 为什么不再用 paused 处理遮挡：给 MTKView.paused 赋值会重建 display link，
+// macOS 15 上这个重建能拖到秒级 ⇒ 切焦点（会让窗口遮挡状态抖动）被感知成"卡 3 秒"。
+// paused 只保留给"托盘隐藏"（用户明确要求那种场景零绘制）。遮挡时降到 4 fps 探针档，
+// 实测 CPU 仍为 0.0%，能耗效果不变。
+static uint32_t g_occGen = 0;
+static bool g_occluded = false;      // 窗口被完全遮挡（去抖后）
+static void guiForceFrame();                        // 前置声明（遮挡分支要用）
+static void guiForceFrameSoon(double delaySec);
+static void guiForceFrameWhy(const char* why);
+
+static void guiSetOcclusionDebounced(bool visible) {
+    const uint32_t gen = ++g_occGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       if (gen != g_occGen) return;   // 期间又变了 ⇒ 这次通知作废
+                       if (g_occluded == !visible) return;
+                       g_occluded = !visible;
+                       if (visible) { guiSetActive(); guiForceFrame(); guiForceFrameSoon(0.15); }
+                       // 遮挡时不碰 paused / 帧率（都会重建 display link）⇒ 只是不画
+                       peq_dbg( "[gui] occlusion: %s\n", g_occluded ? "hidden" : "visible");
+                   });
+}
+
 // 记录"内容还会变 N 秒"：音频在流动 / 鼠标在动 / 参数在改 / 柱体还在回落
 static void guiTouchActivity(double ahead = 1.2) {
     g_activeUntil = std::max(g_activeUntil, wallNow() + ahead);
@@ -345,6 +388,17 @@ static bool isMuted(AudioDeviceID d) {
 }
 
 // 拖音量条的意图就是要出声：写音量的同时解除静音（实测 macOS 26 扬声器常见 mute=1 & vol=0）
+// 设置静音（Output 优先，再退 Global）：菜单里的 Mute 用
+static void setMuted(AudioDeviceID d, bool muted) {
+    if (d == kAudioObjectUnknown) return;
+    const UInt32 v = muted ? 1 : 0;
+    AudioObjectPropertyAddress pa = {kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput,
+                                     kAudioObjectPropertyElementMain};
+    if (AudioObjectSetPropertyData(d, &pa, 0, nullptr, sizeof(v), &v) == noErr) return;
+    pa.mScope = kAudioObjectPropertyScopeGlobal;
+    AudioObjectSetPropertyData(d, &pa, 0, nullptr, sizeof(v), &v);
+}
+
 static void clearMute(AudioDeviceID d) {
     AudioObjectPropertyAddress pa = {kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput,
                                      kAudioObjectPropertyElementMain};
@@ -377,20 +431,107 @@ static bool getVolumeScalar(AudioDeviceID d, Float32& out) {
     return false;
 }
 
-static void setVolumeScalar(AudioDeviceID d, Float32 v) {
+// 返回是否至少有一路写成功——旧版返回 void，写失败（设备 id 失效）没人知道，
+// 界面表现就是"拖完马上复位"。
+static bool setVolumeScalar(AudioDeviceID d, Float32 v) {
     AudioObjectPropertyAddress pa = {kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput,
                                      kAudioObjectPropertyElementMain};
     UInt32 sz = sizeof(v);
-    if (AudioObjectSetPropertyData(d, &pa, 0, nullptr, sz, &v) == noErr) return;
+    if (AudioObjectSetPropertyData(d, &pa, 0, nullptr, sz, &v) == noErr) return true;
     pa.mScope = kAudioObjectPropertyScopeGlobal;
-    if (AudioObjectSetPropertyData(d, &pa, 0, nullptr, sz, &v) == noErr) return;
-    if (setVolumeDecibels(d, kAudioObjectPropertyScopeOutput, v)) return;
-    if (setVolumeDecibels(d, kAudioObjectPropertyScopeGlobal, v)) return;
+    if (AudioObjectSetPropertyData(d, &pa, 0, nullptr, sz, &v) == noErr) return true;
+    if (setVolumeDecibels(d, kAudioObjectPropertyScopeOutput, v)) return true;
+    if (setVolumeDecibels(d, kAudioObjectPropertyScopeGlobal, v)) return true;
     pa.mScope = kAudioObjectPropertyScopeOutput;
+    bool any = false;
     for (UInt32 el = 1; el <= 2; ++el) {
         pa.mElement = el;
-        AudioObjectSetPropertyData(d, &pa, 0, nullptr, sz, &v);
+        if (AudioObjectSetPropertyData(d, &pa, 0, nullptr, sz, &v) == noErr) any = true;
     }
+    return any;
+}
+
+// 最近一次用户写音量的时刻（轮询要避让，避免"用旧值把滑块顶回去"）
+static double g_lastVolWrite = 0.0;
+
+static AudioDeviceID findDeviceByNameLive(const std::string& name);   // 前置声明（见下）
+
+// 实时读某个 id 的设备名（**不走缓存**）
+static std::string deviceNameLive(AudioDeviceID d) {
+    AudioObjectPropertyAddress pa = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+                                     kAudioObjectPropertyElementMain};
+    CFStringRef cfn = nullptr; UInt32 sz = sizeof(cfn);
+    std::string out;
+    if (AudioObjectGetPropertyData(d, &pa, 0, nullptr, &sz, &cfn) == noErr && cfn) {
+        char buf[128] = {0};
+        CFStringGetCString(cfn, buf, sizeof(buf), kCFStringEncodingUTF8);
+        CFRelease(cfn);
+        out = buf;
+    }
+    return out;
+}
+
+// 拿到**可信**的设备 id：缓存里的 AudioDeviceID 在 coreaudiod 重启后会被**复用**
+// （旧 id 指向另一台设备），所以每次用之前核一下"这个 id 现在叫什么"；
+// 名字不符就按名字实时重解析。返回 kAudioObjectUnknown = 该设备当前不存在。
+static AudioDeviceID validatedDev(DevCtl& ctl) {
+    if (ctl.name.empty()) return ctl.dev;
+    if (ctl.dev != kAudioObjectUnknown && deviceNameLive(ctl.dev) == ctl.name) return ctl.dev;
+    const AudioDeviceID nd = findDeviceByNameLive(ctl.name);
+    if (nd != kAudioObjectUnknown) {
+        peq_dbg( "[gui] device id revalidated: '%s' 0x%x -> 0x%x\n",
+                ctl.name.c_str(), (unsigned)ctl.dev, (unsigned)nd);
+        ctl.dev = nd;
+    }
+    return nd;
+}
+
+// 实时"名字→设备 id"（**不走缓存**）。
+// 为什么需要：g_devCache 是后台刷新的快照，coreaudiod 重启后设备 id 会被重新分配，
+// 而缓存里还是「旧名字→旧 id」⇒ 按名字解析会拿到**别的设备**（实测：OUT 被绑到 VfdPEQ 的 id）。
+// 这条路径只在 rebind / 失配纠错时用，频率极低，可以直接查 HAL。
+static AudioDeviceID findDeviceByNameLive(const std::string& name) {
+    AudioObjectPropertyAddress pa = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+                                     kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &pa, 0, nullptr, &size) != noErr) return kAudioObjectUnknown;
+    std::vector<AudioDeviceID> devs(size / sizeof(AudioDeviceID));
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, nullptr, &size, devs.data()) != noErr) return kAudioObjectUnknown;
+    for (auto d : devs) {
+        AudioObjectPropertyAddress na = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+                                         kAudioObjectPropertyElementMain};
+        CFStringRef cfn = nullptr; UInt32 sz = sizeof(cfn);
+        if (AudioObjectGetPropertyData(d, &na, 0, nullptr, &sz, &cfn) != noErr || !cfn) continue;
+        char buf[128] = {0};
+        CFStringGetCString(cfn, buf, sizeof(buf), kCFStringEncodingUTF8);
+        CFRelease(cfn);
+        if (name == buf) return d;
+    }
+    return kAudioObjectUnknown;
+}
+
+// 写音量（带自愈）：id 失效时按名字重新解析再试一次。
+// 为什么需要：**首次启动/驱动安装会重启 coreaudiod，所有设备 id 全变**，
+// 老 id 上的写入静默失败 ⇒ 用户拖完滑块马上被轮询复位（macOS 15 新装复现）。
+static bool applyVolume(DevCtl& ctl, float v) {
+    if (ctl.dev == kAudioObjectUnknown) return false;
+    validatedDev(ctl);                      // 写之前先确认 id 还指着这台设备
+    if (ctl.dev == kAudioObjectUnknown) return false;
+    clearMute(ctl.dev);
+    if (setVolumeScalar(ctl.dev, v)) { g_lastVolWrite = wallNow(); return true; }
+    const AudioDeviceID nd = findDeviceByNameLive(ctl.name);   // 实时解析（缓存可能指向被复用的旧 id）
+    if (nd != kAudioObjectUnknown && nd != ctl.dev) {
+        ctl.dev = nd;
+        clearMute(nd);
+        if (setVolumeScalar(nd, v)) {
+            g_lastVolWrite = wallNow();
+            peq_dbg( "[gui] volume write: rebound '%s' to dev 0x%x\n", ctl.name.c_str(), (unsigned)nd);
+            return true;
+        }
+    }
+    peq_dbg( "[gui] WARNING: volume write failed on '%s' (dev 0x%x)\n",
+            ctl.name.c_str(), (unsigned)ctl.dev);
+    return false;
 }
 
 // read engine.status -> bind the OUT volume device
@@ -422,13 +563,13 @@ static void refreshEngineStatus() {
         g_conf.restoreName.clear();
         g_restoreTriedName.clear();
         g_dirtySave = true;
-        fprintf(stderr, "[gui] restore done: '%s'\n", outName.c_str());
+        peq_dbg( "[gui] restore done: '%s'\n", outName.c_str());
     }
     // ② 发起过但引擎没绑上（设备在列表里却不可用）⇒ 放弃这次，避免反复切/反复写盘。
     //    判据带 5 s 宽限：过短会把"热加载 + rebind"的正常耗时当成失败。
     else if (!g_restoreTriedName.empty() && g_conf.restoreName == g_restoreTriedName &&
              outName != g_restoreTriedName && nowI - g_restoreTriedAt > 5.0) {
-        fprintf(stderr, "[gui] restore failed: engine still on '%s' (target '%s') -> pending dropped\n",
+        peq_dbg( "[gui] restore failed: engine still on '%s' (target '%s') -> pending dropped\n",
                 outName.c_str(), g_restoreTriedName.c_str());
         g_conf.outputName  = outName;
         g_conf.restoreName = outName;          // 惰性：与当前相同，永不触发
@@ -446,19 +587,19 @@ static void refreshEngineStatus() {
         if (!g_conf.outputName.empty()) g_conf.restoreName = g_conf.outputName;
         g_conf.outputName = outName;
         g_dirtySave = true;
-        fprintf(stderr, "[gui] output lost -> fell back to '%s'; pending restore '%s'\n",
+        peq_dbg( "[gui] output lost -> fell back to '%s'; pending restore '%s'\n",
                 outName.c_str(), g_conf.restoreName.c_str());
     }
     tryRestoreLostOutput();
 
     if (!outName.empty() && outName != g_outCtl.name) {
         AudioDeviceID d = findDeviceByName(outName);
-        fprintf(stderr, "[gui] engine.status: '%s' -> dev=0x%x\n", outName.c_str(), d);
+        peq_dbg( "[gui] engine.status: '%s' -> dev=0x%x\n", outName.c_str(), d);
         if (d != kAudioObjectUnknown) {
             g_outCtl.dev = d;
             g_outCtl.name = outName;
             g_outCtl.has = getVolumeScalar(d, g_outCtl.vol);
-            fprintf(stderr, "[gui] OUT bind: has=%d vol=%.2f\n", (int)g_outCtl.has, g_outCtl.vol);
+            peq_dbg( "[gui] OUT bind: has=%d vol=%.2f\n", (int)g_outCtl.has, g_outCtl.vol);
         }
     }
 }
@@ -471,34 +612,67 @@ struct VolSnapshot { bool inHas, outHas, inMuted, outMuted; float inVol, outVol;
                      AudioDeviceID inDev, outDev; bool inRebound, outRebound; };
 
 static void pollAudioStateAsync() {
-    static std::atomic<bool> busy{false};
-    bool expect = false;
-    if (!busy.compare_exchange_strong(expect, true)) return;   // 上一轮未完成则跳过
+    // ⚠️ 旧版用 `busy` 布尔做"上一轮未完成则跳过"，但**没有超时**：
+    //    coreaudiod 重启/设备插拔时 HAL 调用可能卡住几秒，后台 block 迟迟不返回 ⇒ busy 永远为真
+    //    ⇒ 音量轮询**永久停止**，之后再也不会自愈（只能重启 App）。macOS 15 新装后的
+    //    "音量拉完就复位"就是这么来的：轮询死了，没人把设备真实值刷回来、也没人纠错设备 id。
+    // 现在：超过 2 s 认为上一轮已失效，直接开新一轮；并用代号丢弃过期结果。
+    static std::atomic<uint64_t> started{0}, done{0};
+    static std::atomic<double>   startedAt{0};
+    if (started.load() > done.load() && wallNow() - startedAt.load() < 2.0) return;
+    const uint64_t myGen = started.fetch_add(1) + 1;
+    startedAt.store(wallNow());
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         VolSnapshot snap{};
-        snap.inDev = g_inCtl.dev; snap.outDev = g_outCtl.dev;
+        // 用"校验过的 id"：coreaudiod 重启后旧 id 可能被复用成别的设备，
+        // 只查"能不能读音量"是分辨不出来的（任何设备都能读）⇒ 先核名字。
+        snap.inDev  = validatedDev(g_inCtl);
+        snap.outDev = validatedDev(g_outCtl);
+        if (snap.inDev  == kAudioObjectUnknown) snap.inDev  = g_inCtl.dev;
+        if (snap.outDev == kAudioObjectUnknown) snap.outDev = g_outCtl.dev;
         if (g_inCtl.dev != kAudioObjectUnknown) {
             snap.inHas = getVolumeScalar(g_inCtl.dev, snap.inVol);
-            if (!snap.inHas) {                                   // 睡眠唤醒后设备 ID 变化 → 按名字重绑
-                const AudioDeviceID nd = findDeviceByName(g_inCtl.name);
-                if (nd != kAudioObjectUnknown) { g_inCtl.dev = nd; snap.inHas = getVolumeScalar(nd, snap.inVol); snap.inRebound = true; }
+            if (!snap.inHas) {                                   // 设备 ID 变化（coreaudiod 重启/睡眠唤醒）→ 按名字重绑
+                const AudioDeviceID nd = findDeviceByNameLive(g_inCtl.name);
+                if (nd != kAudioObjectUnknown && nd != snap.inDev) {
+                    snap.inDev = nd;                             // 只改 snapshot，由主队列落地
+                    snap.inHas = getVolumeScalar(nd, snap.inVol);
+                    snap.inRebound = true;
+                }
             }
-            snap.inMuted = isMuted(g_inCtl.dev);
+            snap.inMuted = isMuted(snap.inDev);
         }
         if (g_outCtl.dev != kAudioObjectUnknown) {
             snap.outHas = getVolumeScalar(g_outCtl.dev, snap.outVol);
             if (!snap.outHas) {
-                const AudioDeviceID nd = findDeviceByName(g_outCtl.name);
-                if (nd != kAudioObjectUnknown) { g_outCtl.dev = nd; snap.outHas = getVolumeScalar(nd, snap.outVol); snap.outRebound = true; }
+                const AudioDeviceID nd = findDeviceByNameLive(g_outCtl.name);
+                if (nd != kAudioObjectUnknown && nd != snap.outDev) {
+                    snap.outDev = nd;
+                    snap.outHas = getVolumeScalar(nd, snap.outVol);
+                    snap.outRebound = true;
+                }
             }
-            snap.outMuted = isMuted(g_outCtl.dev);
+            snap.outMuted = isMuted(snap.outDev);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            busy.store(false);
-            g_inCtl.has = snap.inHas; g_inCtl.vol = snap.inVol; g_inCtl.muted = snap.inMuted;
-            if (snap.inRebound) g_inCtl.dev = snap.inDev;
-            g_outCtl.has = snap.outHas; g_outCtl.vol = snap.outVol; g_outCtl.muted = snap.outMuted;
-            if (snap.outRebound) g_outCtl.dev = snap.outDev;
+            const uint64_t prevDone = done.load();
+            done.store(myGen > prevDone ? myGen : prevDone);
+            if (myGen + 1 < started.load()) return;   // 已经有更新的一轮发起 ⇒ 这份结果过期，丢掉
+            g_inCtl.has = snap.inHas; g_inCtl.muted = snap.inMuted;
+            if (snap.inRebound || snap.outRebound) refreshDeviceCacheAsync();   // 缓存自愈
+            if (snap.inRebound) {          // ⚠️ 落地的是**新** id（旧代码把旧 id 写回去 ⇒ 重绑永不生效）
+                g_inCtl.dev = snap.inDev;
+                peq_dbg("IN volume control rebound -> dev 0x%x", (unsigned)snap.inDev);
+            }
+            // 用户刚（0.3 s 内）写过音量 ⇒ 不要用轮询的旧值覆盖滑块（这正是"拉完就复位"的观感来源）
+            if (wallNow() - g_lastVolWrite > 0.3) g_inCtl.vol = snap.inVol;
+
+            g_outCtl.has = snap.outHas; g_outCtl.muted = snap.outMuted;
+            if (snap.outRebound) {
+                g_outCtl.dev = snap.outDev;
+                peq_dbg("OUT volume control rebound -> dev 0x%x", (unsigned)snap.outDev);
+            }
+            if (wallNow() - g_lastVolWrite > 0.3) g_outCtl.vol = snap.outVol;
             if (snap.outMuted) g_outCtl.vol = 0.0f;
         });
     });
@@ -556,7 +730,7 @@ static void rebuildAnalyzer(int shmRate) {
     g_meters.prepare((double)shmRate, mcfg);  // 声量计仍按**原始**采样率算时间常数
     g_appliedRate    = (int)std::lround(g_decim.outRate());
     g_appliedShmRate = (uint32_t)shmRate;
-    fprintf(stderr, "[gui] spectrum: %d Hz -> decim %d:1 -> %.0f Hz, FFT %d -> %d bands\n",
+    peq_dbg( "[gui] spectrum: %d Hz -> decim %d:1 -> %.0f Hz, FFT %d -> %d bands\n",
             shmRate, g_decim.factor(), g_decim.outRate(), g_analyzer.fftSize(),
             (int)g_analyzer.numBands());
 }
@@ -568,7 +742,7 @@ static void vfdStepAudio(double dt) {
         g_shm = shmring::ShmFrameRing::open("/vfdpeq_audio");
         if (g_shm && g_shm->ok() && !shmAttachLogged) {
             shmAttachLogged = true;
-            fprintf(stderr, "[gui] shm attached (%u Hz)\n", g_shm->sampleRate());
+            peq_dbg("shm attached (%u Hz)", g_shm->sampleRate());
         }
     }
     if (g_shm && !g_shm->ok()) { g_shm->destroy(); g_shm = nullptr; }
@@ -579,7 +753,7 @@ static void vfdStepAudio(double dt) {
         const uint64_t h = g_shm->headSeq();
         if (h != lastHead) { lastHead = h; lastAdv = wallNow(); }
         else if (wallNow() - lastAdv > 2.0) {
-            fprintf(stderr, "[gui] shm stale (head frozen), re-attaching\n");
+            peq_dbg("shm stale (head frozen), re-attaching");
             g_shm->destroy();
             g_shm = nullptr;
             lastAdv = wallNow();
@@ -649,10 +823,10 @@ static void vfdStepDraw(double dt) {
             g_screen->bandRowRect(0, by0, by1);
             const int sb = g_screen->specBottomRow();
             if (by0 <= sb + 1)
-                fprintf(stderr, "[gui] ERROR: layout overlap (rows=%d bandTop=%d specBottom=%d)\n",
+                peq_dbg( "[gui] ERROR: layout overlap (rows=%d bandTop=%d specBottom=%d)\n",
                         rowsDual, by0, sb);
             else
-                fprintf(stderr, "[gui] layout ok: rows=%d bands=%d bandTop=%d specBottom=%d gap=%d\n",
+                peq_dbg( "[gui] layout ok: rows=%d bands=%d bandTop=%d specBottom=%d gap=%d\n",
                         rowsDual, (int)vfdrender::Screen::kBandRows, by0, sb, by0 - sb);
         }
         g_screen->setTheme((vfdrender::Theme)std::clamp(g_themeIdx, 0, vfdrender::kThemeCount - 1));
@@ -1173,17 +1347,19 @@ static void drawControlInteractions(double dt) {
         float u = (ImGui::GetIO().MousePos.x - left) / wpx;
         u = std::min(1.0f, std::max(0.0f, u));
         ctl.vol = u;
-        clearMute(ctl.dev);
-        setVolumeScalar(ctl.dev, ctl.vol);
+        applyVolume(ctl, ctl.vol);
     };
+    // 本帧是否有音量滑块被按住：**每帧从零求或**，不能闩（旧写法 `act || g_volEditing` 一旦
+    // 某条分支不执行就会永久为真 ⇒ 轮询永久停止，音量再也不跟随设备）。
+    bool volEdit = false;
     if (g_inCtl.has) {
         float d; bool act;
         ctlHotzone("volin", slIn, g_glowVol[0], dt, d, act);
-        g_volEditing = act;
+        volEdit = volEdit || act;
         if (ImGui::IsItemClicked(0)) clickSetVol(slIn, g_inCtl);
         if (act && d != 0) {
             g_inCtl.vol = std::min(1.0f, std::max(0.0f, g_inCtl.vol + d));
-            clearMute(g_inCtl.dev); setVolumeScalar(g_inCtl.dev, g_inCtl.vol);
+            applyVolume(g_inCtl, g_inCtl.vol);
             peq_dbg("ui: IN volume drag -> %.0f%%", g_inCtl.vol * 100);   // debug
         }
         if (ImGui::IsItemHovered())
@@ -1193,7 +1369,7 @@ static void drawControlInteractions(double dt) {
             float pct = g_inCtl.vol * 100.0f;
             if (ImGui::SliderFloat("##v", &pct, 0.f, 100.f, "%.0f %%")) {
                 g_inCtl.vol = pct / 100.0f;
-                clearMute(g_inCtl.dev); setVolumeScalar(g_inCtl.dev, g_inCtl.vol);
+                applyVolume(g_inCtl, g_inCtl.vol);
             }
             ImGui::EndPopup();
         }
@@ -1201,11 +1377,11 @@ static void drawControlInteractions(double dt) {
     if (g_outCtl.has) {
         float d; bool act;
         ctlHotzone("volout", slOut, g_glowVol[1], dt, d, act);
-        g_volEditing = act || g_volEditing;
+        volEdit = volEdit || act;
         if (ImGui::IsItemClicked(0)) clickSetVol(slOut, g_outCtl);
         if (act && d != 0) {
             g_outCtl.vol = std::min(1.0f, std::max(0.0f, g_outCtl.vol + d));
-            clearMute(g_outCtl.dev); setVolumeScalar(g_outCtl.dev, g_outCtl.vol);
+            applyVolume(g_outCtl, g_outCtl.vol);
             peq_dbg("ui: OUT volume drag -> %.0f%%", g_outCtl.vol * 100);   // debug
         }
         if (ImGui::IsItemHovered())
@@ -1216,11 +1392,13 @@ static void drawControlInteractions(double dt) {
             float pct = g_outCtl.vol * 100.0f;
             if (ImGui::SliderFloat("##v", &pct, 0.f, 100.f, "%.0f %%")) {
                 g_outCtl.vol = pct / 100.0f;
-                clearMute(g_outCtl.dev); setVolumeScalar(g_outCtl.dev, g_outCtl.vol);
+                applyVolume(g_outCtl, g_outCtl.vol);
             }
             ImGui::EndPopup();
         }
     }
+    g_volEditing = volEdit;   // 两个滑块都处理完再统一落地
+
     // [>]：弹出可用输出设备菜单；选择后写 conf，引擎 ~1s 热切换
     {
         static std::vector<std::pair<AudioDeviceID, std::string>> devList;
@@ -1565,7 +1743,7 @@ static void tryRestoreLostOutput() {
     // 设备是不是真的回来了？走缓存查找（主线程零 CoreAudio 枚举）
     if (findDeviceByName(g_conf.restoreName) == kAudioObjectUnknown) return;
 
-    fprintf(stderr, "[gui] restore output device: '%s' -> '%s'\n",
+    peq_dbg( "[gui] restore output device: '%s' -> '%s'\n",
             g_conf.outputName.c_str(), g_conf.restoreName.c_str());
     g_restoreTriedName = g_conf.restoreName;      // 记录本次尝试（成败由 status 回判）
     g_restoreTriedAt   = wallNow();
@@ -1959,6 +2137,9 @@ static void setLaunchAtLogin(bool on) {
 - (void)coreOffAction;
 - (void)deviceOffAction;
 - (void)devicePick:(NSMenuItem*)sender;
+- (void)volStepAction:(NSMenuItem*)sender;      // ±10%
+- (void)volPresetAction:(NSMenuItem*)sender;    // 0/25/50/75/100%
+- (void)volMuteAction:(NSMenuItem*)sender;
 - (void)devMenuSink:(NSMenuItem*)sender;
 - (void)toggleLogin;
 - (void)showAbout;
@@ -1979,21 +2160,57 @@ static void imguiResetMouseAfterMenu() {
 }
 
 
+// ---------------------------------------------------------------- 立即补帧
+// 实测（macOS 15 + 0.3.8 日志）：`window became key` 之后 display link 要 **0.2~0.85 s**
+// 才给下一个回调（10/10 次 cb gap 都落在 became key 之后 0.17~0.92 s），
+// 且"显示窗口"时 `first frame after show` 的 460~570 ms 里 **show->cb 占 448~559 ms**
+// （drawable/encode/commit 全是 0）⇒ 冻的是"等回调"，不是画得慢。
+// 所以：成为 key / 显示 / 解除遮挡时**不等 link，自己同步画一帧**，并补两帧覆盖 link 恢复前的空窗。
+static void guiForceFrame() {
+    guiForceFrameWhy("key/show/occlusion");
+}
+
+static void guiForceFrameWhy(const char* why) {
+    if (g_appTerminating || !g_mtkView || !g_viewVisible || g_occluded) {
+        peq_dbg("force frame skipped (vis=%d occ=%d mtk=%d, why=%s)", (int)g_viewVisible,
+                (int)g_occluded, (int)(g_mtkView != nil), why);
+        return;
+    }
+    guiTouchActivity(2.0);        // 让"无变化"门控放行（否则这一帧会被跳过）
+    g_needRedraw = true;
+    peq_dbg("force frame (%s)", why);   // 自证：补帧确实发生
+    [g_mtkView draw];             // MTKView 的公开方法：同步走一次 delegate，效果等同 link 回调
+}
+
+static void guiForceFrameSoon(double delaySec) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ guiForceFrame(); });
+}
+
 // 托盘的"显示/隐藏窗口"——抽成函数，让 SIGUSR2 测试钩子走**同一条代码路径**。
 // （以前用全屏遮窗口去近似“隐藏”，验的不是同一条路：遮挡靠 occlusionState，
 //   托盘是 orderOut + paused。两者对渲染循环的效果一样，但现在能直接触发托盘那条。）
 static void guiToggleWindow() {
     if (g_appTerminating || !g_window) return;
-    if (g_window.isVisible) {
+    if (g_viewVisible) {
         [g_window orderOut:nil];
-        guiSetViewVisible(false);   // 能耗门控 ①：隐藏后 display link 暂停，零绘制
-        fprintf(stderr, "[gui] tray: window hidden (MTKView paused, 0 draws)\n");
+        guiSetViewVisible(false);   // 能耗门控 ①：隐藏后跳过全部绘制（实测 CPU 0.0%）
+        peq_dbg( "[gui] tray: window hidden (frames skipped, 0 draws)\n");
     } else {
         [g_window makeKeyAndOrderFront:nil];
+        // ⚠️ 托盘显示时**我们自己知道它可见**：不能等 occlusion 通知（实测要 ~1.2 s 才翻过来，
+        //    期间 g_occluded 还是 true ⇒ 补帧被挡、窗口一片空白）。
+        g_occluded = false;
+        g_occGen++;                    // 作废在途的遮挡去抖结果
         guiSetViewVisible(true);
         [NSApp activateIgnoringOtherApps:YES];
-        imguiResetMouseAfterMenu();   // debug: 窗口 orderOut/orderFront 后复位 ImGui 鼠标状态（同 NSMenu 吞 UP 场景）
-        fprintf(stderr, "[gui] tray: window shown\n");
+        imguiResetMouseAfterMenu();   // 同 NSMenu 吞 UP 场景（这里也顺手复位）
+        g_shownAt = wallNow();
+        peq_dbg( "[gui] tray: window shown (occ forced clear)");
+        // display link 在 orderFront/成为 key 之后要 0.2~1.2 s 才给回调（实测），不等它。
+        guiForceFrame();
+        guiForceFrameSoon(0.15);
+        guiForceFrameSoon(0.40);
     }
 }
 
@@ -2062,6 +2279,39 @@ static void guiToggleWindow() {
         it.state = (!running.empty() && running == n && engineAlive()) ? NSControlStateValueOn
                                                                      : NSControlStateValueOff;
     }
+    // ---- Device ▸ Volume ▸：直接调真实输出设备的音量（与窗口里的 OUT 滑块同一个来源）----
+    // 为什么用子菜单而不是"菜单里塞滑块"：NSMenu 中的自定义视图在键盘/关闭/hover 上容易出怪行为；
+    // 而菜单每次打开都会重建 ⇒ 标题里的百分比永远是最新值。
+    if (g_outCtl.has && engineAlive()) {
+        [dev addItem:[NSMenuItem separatorItem]];
+        NSMenuItem* volItem = [dev addItemWithTitle:
+            [NSString stringWithFormat:@"Volume: %.0f%%%@", g_outCtl.vol * 100.0f,
+                                       g_outCtl.muted ? @"  (muted)" : @""]
+                                        action:nil keyEquivalent:@""];
+        NSMenu* vol = [[NSMenu alloc] initWithTitle:@"Volume"];
+        volItem.submenu = vol;
+        {   // 步进 ±10%
+            NSMenuItem* up = [vol addItemWithTitle:@"+ 10%" action:@selector(volStepAction:) keyEquivalent:@""];
+            up.target = self; up.representedObject = @(0.10);
+            NSMenuItem* dn = [vol addItemWithTitle:@"- 10%" action:@selector(volStepAction:) keyEquivalent:@""];
+            dn.target = self; dn.representedObject = @(-0.10);
+        }
+        {   // 静音开关
+            NSMenuItem* mute = [vol addItemWithTitle:(g_outCtl.muted ? @"Unmute" : @"Mute")
+                                              action:@selector(volMuteAction:) keyEquivalent:@""];
+            mute.target = self;
+            mute.state = g_outCtl.muted ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        [vol addItem:[NSMenuItem separatorItem]];
+        for (NSNumber* pct in @[@100, @75, @50, @25, @0]) {   // 预设档位
+            NSMenuItem* it = [vol addItemWithTitle:[NSString stringWithFormat:@"%@%%", pct]
+                                            action:@selector(volPresetAction:) keyEquivalent:@""];
+            it.target = self;
+            it.representedObject = pct;
+            it.state = (std::fabs(g_outCtl.vol - pct.doubleValue / 100.0) < 0.02)
+                           ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    }
     if (!g_conf.restoreName.empty() && g_conf.restoreName != g_conf.outputName) {
         [dev addItem:[NSMenuItem separatorItem]];
         NSMenuItem* pend = [dev addItemWithTitle:[NSString stringWithFormat:@"will restore: %s",
@@ -2088,6 +2338,26 @@ static void guiToggleWindow() {
 - (void)devicePick:(NSMenuItem*)sender {
     deviceSelect(sender.representedObject);
     imguiResetMouseAfterMenu();   // debug
+}
+// 菜单里的音量调节：与窗口 OUT 滑块共用 applyVolume()（带"句柄失效自愈"）
+- (void)volStepAction:(NSMenuItem*)sender {
+    const float d = (float)[sender.representedObject doubleValue];
+    g_outCtl.vol = std::min(1.0f, std::max(0.0f, g_outCtl.vol + d));
+    applyVolume(g_outCtl, g_outCtl.vol);
+    imguiResetMouseAfterMenu();
+}
+- (void)volPresetAction:(NSMenuItem*)sender {
+    const float v = (float)([sender.representedObject doubleValue] / 100.0);
+    g_outCtl.vol = v;
+    applyVolume(g_outCtl, v);
+    imguiResetMouseAfterMenu();
+}
+- (void)volMuteAction:(NSMenuItem*)sender {
+    const bool mute = !g_outCtl.muted;
+    setMuted(g_outCtl.dev, mute);
+    g_outCtl.muted = mute;
+    if (mute) g_outCtl.vol = 0.0f;      // 与轮询行为一致（轮询会把真实值读回来）
+    imguiResetMouseAfterMenu();
 }
 - (void)toggleLogin   { setLaunchAtLogin(!launchAtLoginOn()); }
 // debug: About——仓库地址 + debug 日志开关（持久化于 conf 的 debug_logging 字段）
@@ -2366,7 +2636,12 @@ static void drawFrame(id<MTLDevice> device) {
                     NSString* v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
                     ver = v ? std::string(v.UTF8String) : std::string("dev");
                 }
+#ifdef PEQQ_BUILD_TAG
+                ImGui::TextDisabled("VfdPEQ v%s  (%s)  build %s", ver.c_str(),
+                                    g_bundleMode ? "app" : "dev build", PEQQ_BUILD_TAG);
+#else
                 ImGui::TextDisabled("VfdPEQ v%s  (%s)", ver.c_str(), g_bundleMode ? "app" : "dev build");
+#endif
                 ImGui::Separator();
             }
             // debug: 仓库跳转——ImGui 层点击（NSWorkspace 打开浏览器，此前 AppKit NSButton
@@ -2408,10 +2683,27 @@ static void drawFrame(id<MTLDevice> device) {
 - (BOOL)acceptsFirstResponder { return YES; }
 // 窗口被完全遮挡 / 隐藏 / 移出屏幕 → 停掉 display link（能耗门控 ①）。
 // 注意：本类是 NSWindow 的 delegate（见 main 里的 window.delegate = view）。
+- (void)windowDidBecomeKey:(NSNotification*)note {
+    (void)note;
+    peq_dbg( "[gui] window became key\n");
+    // 成为 key ⇒ 必然可见：把可能还没翻过来的遮挡标志清掉（它是补帧的前置条件）。
+    // 实测遮挡通知在 orderFront 之后要 ~1.2 s 才到，期间 g_occluded 还是 true ⇒ 什么都画不成。
+    g_occluded = false;
+    g_occGen++;
+    // display link 在成为 key 之后要 0.2~0.85 s 才给回调（实测 10/10 次 cb gap 都在这之后），
+    // 不等它，自己先画一帧，再补两拍。
+    guiForceFrame();
+    guiForceFrameSoon(0.15);
+    guiForceFrameSoon(0.40);
+}
+- (void)windowDidResignKey:(NSNotification*)note {
+    (void)note;
+    peq_dbg( "[gui] window resigned key\n");
+}
 - (void)windowDidChangeOcclusionState:(NSNotification*)note {
     (void)note;
     const BOOL vis = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
-    guiSetViewVisible(vis ? true : false);
+    guiSetOcclusionDebounced(vis != 0);
 }
 @end
 
@@ -2425,34 +2717,66 @@ static void drawFrame(id<MTLDevice> device) {
     CAMetalLayer* layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    // ⚠️ `nextDrawable` 默认最多阻塞 **1 秒**（allowsNextDrawableTimeout = YES）。
+    //    窗口刚从隐藏恢复 / 窗口刚被激活时，合成器的 drawable 池还是空的 ⇒ 就会卡到超时，
+    //    表现正是"从隐藏到显示""单击选中窗口"各卡 ~1 秒（macOS 15 上更容易撞上）。
+    //    关掉后拿不到 drawable 立刻返回 nil，我们在 drawInMTKView 里已经处理该分支（跳过这一帧）。
+    layer.allowsNextDrawableTimeout = NO;
     self.view.layer = layer;
 }
 - (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
 - (void)drawInMTKView:(MTKView*)view {
+    // ---- 诊断：渲染回调间隔看门狗 ----
+    // ⚠️ 旧的 `SLOW FRAME`（帧间隔 > 0.5 s）测不到"卡"：静默档本来就会跳帧，它被饿死的数据掩盖了。
+    //    这里量的是**回调本身的间隔**（正常 33 ms），>200 ms 就把当时状态一起打出来 ——
+    //    隐藏→显示 / 切焦点后的停顿必然落在这条线上。
+    {
+        static double lastCb = 0.0;
+        const double nowCb = wallNow();
+        if (lastCb > 0.0) {
+            const double gapMs = (nowCb - lastCb) * 1000.0;
+            if (gapMs > 200.0)
+                peq_dbg( "[gui] cb gap %.0f ms (vis=%d occ=%d full=%d paused=%d fps=%.0f sinceShow=%.0f)\n",
+                        gapMs, (int)g_viewVisible, (int)g_occluded, (int)g_guiFullRate,
+                        (int)view.paused, (double)view.preferredFramesPerSecond,
+                        g_shownAt > 0 ? (nowCb - g_shownAt) * 1000.0 : -1.0);
+        }
+        lastCb = nowCb;
+    }
     // debug: 门控探针（每秒一条，仅在打开调试日志时输出）——验证"降频/不画"的判据
     {
         static double lastGateLog = 0;
         const double gnow = wallNow();
         if (gnow - lastGateLog > 1.0) {
             lastGateLog = gnow;
-            peq_dbg("gate: vis=%d full=%d need=%d input=%d until=%+.2f silent=%d fps=%.0f occ=%d",
+            // ⚠️ fpsReq = preferredFramesPerSecond（请求值，固定 30）；fpsAct = ImGui 的实际 1 s EMA。
+            //    旧版只打请求值，看日志会误以为"一直 30 fps"（实测有掉到 8/17 的时刻）。
+            peq_dbg("gate: vis=%d full=%d need=%d input=%d until=%+.2f silent=%d fpsReq=%.0f fpsAct=%.0f occ=%d",
                     (int)g_viewVisible, (int)g_guiFullRate, (int)g_needRedraw,
                     (int)g_inputEvent.load(), g_activeUntil - gnow, (int)g_silentAudio,
-                    (double)view.preferredFramesPerSecond,
+                    (double)view.preferredFramesPerSecond, (double)ImGui::GetIO().Framerate,
                     (int)((view.window.occlusionState & NSWindowOcclusionStateVisible) != 0));
         }
     }
     // ---- 能耗门控（三级） ----
     // ① 窗口不可见 → 一帧都不画（display link 本已暂停，这里是双保险）
     if (!g_viewVisible) return;
+    // ①b 被完全遮挡：不取 drawable、不编码 → 实际零绘制，但**不暂停 display link**
+    //     （暂停/恢复会重建 link，macOS 15 上能拖到秒级，切焦点时会像"卡 3 秒"）。
+    if (g_occluded) return;
     // ② 静默探针档：只推进音频拍（抽 shm / 降采样 / 静默门控），不碰屏幕与纹理
     if (!g_guiFullRate) {
+        // 静默档：探针降到 4 Hz（不再靠切帧率省电——切帧率会重建 display link）
+        static double lastProbe = 0;
+        const double nowW = wallNow();
+        if (nowW - lastProbe < 0.25) return;
+        lastProbe = nowW;
         vfdStepAudio(1.0 / (double)kIdleFps);
         if (!guiHasActivity()) return;
-        guiSetActive();
+        g_guiFullRate = true;      // 回动画档（帧率不变）
     } else if (!guiHasActivity()) {
-        // ③ 动画已收尾 → 降档，并且**不提交命令缓冲**（不占用 GPU、不 present）
-        guiSetIdle();
+        // ③ 动画已收尾 → 只标记降档，**不提交命令缓冲**（不占用 GPU、不 present）
+        g_guiFullRate = false;
         return;
     }
     g_needRedraw = false;
@@ -2463,8 +2787,19 @@ static void drawFrame(id<MTLDevice> device) {
     io.DisplayFramebufferScale = ImVec2(scale, scale);
 
     id<MTLCommandBuffer> commandBuffer = [[(AppView*)view commandQueue] commandBuffer];
-    MTLRenderPassDescriptor* renderPassDescriptor = view.currentRenderPassDescriptor;
-    if (renderPassDescriptor == nil) { [commandBuffer commit]; return; }
+    const double tGet0 = wallNow();
+    MTLRenderPassDescriptor* renderPassDescriptor = view.currentRenderPassDescriptor;   // 含 nextDrawable
+    const double tGet1 = wallNow();
+    if (renderPassDescriptor == nil) {
+        // 拿不到 drawable（窗口刚显示/刚激活/被遮挡）：丢掉这一帧，等下一拍（33 ms 后）
+        static double lastSkipLog = 0;
+        if (wallNow() - lastSkipLog > 1.0) {
+            lastSkipLog = wallNow();
+            peq_dbg( "[gui] drawable unavailable -> frame skipped\n");
+        }
+        [commandBuffer commit];
+        return;
+    }
 
     id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:renderPassDescriptor];
     ImGui_ImplMetal_NewFrame(renderPassDescriptor);
@@ -2475,9 +2810,20 @@ static void drawFrame(id<MTLDevice> device) {
 
     ImGui::Render();
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), commandBuffer, renderEncoder);
+    const double tEnc = wallNow();
     [renderEncoder endEncoding];
     [commandBuffer presentDrawable:view.currentDrawable];
     [commandBuffer commit];
+    if (g_shownAt > 0.0) {   // 从"托盘显示"到第一帧真正提交出去，拆成三段看慢在哪
+        const double tEnd = wallNow();
+        peq_dbg( "[gui] first frame after show: %.0f ms (show->cb %.0f, drawable %.0f, encode %.0f, commit %.0f)\n",
+                (tEnd - g_shownAt) * 1000.0,
+                (tGet0 - g_shownAt) * 1000.0,
+                (tGet1 - tGet0) * 1000.0,
+                (tEnc - tGet1) * 1000.0,
+                (tEnd - tEnc) * 1000.0);
+        g_shownAt = 0.0;
+    }
 }
 @end
 
@@ -2606,6 +2952,19 @@ static bool g_sigWarned = false;
 
 static void guiHousekeepTick() {
     if (g_appTerminating) return;
+    // ---- 诊断：主队列延迟 + 各段耗时 ----
+    // 目的：分清日常 `cb gap` 是“主线程被堵”还是“display link 被饿死”。
+    // ① 主队列延迟：从后台队列 post 一个 block 到 main，它执行时报告排队了多久（>100 ms 才打）
+    // ② 各段耗时：housekeeping 自己慢也会堵住主线程（文件 I/O / HAL 调用在公司 EDR 下可能很慢）
+    const double tickT0 = wallNow();
+    {
+        const double postedAt = wallNow();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            const double lat = (wallNow() - postedAt) * 1000.0;
+            if (lat > 100.0)
+                peq_dbg("main queue blocked: %.0f ms (housekeeping probe)", lat);
+        });
+    }
 
     // ① 信号掩码会被外部框架再次屏蔽（实测为 0xFBF7FFE7，含 TERM/INT/USR1/USR2）⇒ 每秒幂等重解
     if (guiSignalsBlocked()) {
@@ -2632,8 +2991,17 @@ static void guiHousekeepTick() {
         checkDeviceMismatch();
     }
 
+    // ④-REPRO 环境变量驱动的显隐循环（仅 `VFD_TOGGLE_TEST=1` 时生效，用于量化"显示后首帧"）。
+    //   为什么需要：SIGUSR2 这种信号钩子会被框架的屏蔽影响，偶发丢信号（实测多次）。
+    if (getenv("VFD_TOGGLE_TEST")) {
+        static int tick = 0;
+        if (++tick % 3 == 0) guiToggleWindow();   // 每 3 s 切一次（hide/show 交替）
+    }
+
     // ④ 引擎 status 轮询（2 s）+ 音量轮询（0.5 s）+ 「掉线前设备」自动恢复
+    const double tBeforeVolPoll = wallNow();
     ensureVolumeBindings();
+    const double volPollMs = (wallNow() - tBeforeVolPoll) * 1000.0;
 
     // ④.5 "当前运行设备"变化时打一条（菜单打勾 / 生命周期排障都用这个口径）
     {
@@ -2641,7 +3009,7 @@ static void guiHousekeepTick() {
         const std::string running = runningOutputName();
         if (running != lastRunning) {
             lastRunning = running;
-            fprintf(stderr, "[gui] running output = '%s' (conf='%s', pending='%s')\n",
+            peq_dbg( "[gui] running output = '%s' (conf='%s', pending='%s')\n",
                     running.c_str(), g_conf.outputName.c_str(), g_conf.restoreName.c_str());
         }
     }
@@ -2652,6 +3020,13 @@ static void guiHousekeepTick() {
             g_dirtySave = false;
             g_lastSave = wallNow();
         }
+    }
+
+    // ---- 诊断收尾：单拍总耗时与关键分段（>50 ms 才打）----
+    {
+        const double totalMs = (wallNow() - tickT0) * 1000.0;
+        if (totalMs > 50.0 || volPollMs > 50.0)
+            peq_dbg("housekeeping slow: total=%.0f ms (volPoll=%.0f ms)", totalMs, volPollMs);
     }
 }
 
@@ -2685,6 +3060,7 @@ static void guiInstallHousekeeping() {
                               200ull * NSEC_PER_MSEC);   // 200 ms 容差（省电）
     dispatch_source_set_event_handler(t, ^{ guiHousekeepTick(); });
     dispatch_resume(t);
+
 
     NSNotificationCenter* nc = [[NSWorkspace sharedWorkspace] notificationCenter];
     [nc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil
@@ -2741,19 +3117,34 @@ int main(int argc, const char** argv) {
         resolveProjectPaths();
         g_conf = peqconf::load(g_confPath.c_str());
         peq_dbg_set_enabled(g_conf.debugLogging);   // debug: conf 的 debug_logging 字段驱动日志开关
+        {   // 日志自证（必须在 debug 开启后打，否则进不了日志）：
+            //   plistVer = 磁盘上 Info.plist 的版本（About 显示的就是它）
+            //   build    = **编译期常量**（时间戳 + git sha）——只有真正的二进制能对上
+#ifdef PEQQ_BUILD_TAG
+            const char* buildTag = PEQQ_BUILD_TAG;
+#else
+            const char* buildTag = "dev";
+#endif
+            NSString* pv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+            peq_dbg("[boot 0] build=%s plistVer=%s (%s) fps=%d occlSkip=1 pausedOnTrayOnly=1 "
+                    "drawableTimeout=NO bands=%d",
+                    buildTag, pv ? pv.UTF8String : "dev", g_bundleMode ? "app" : "dev build",
+                    kAnimFps, (int)vfdrender::Screen::kBandRows);
+            fprintf(stderr, "[gui] build=%s plistVer=%s\n", buildTag, pv ? pv.UTF8String : "dev");
+        }
         // 面板固定 13 段（= Screen::kBandRows），但**默认只开前 10 段**：
         // 老用户的 10 段 conf 不被抢改，只多出 3 个“可启用但默认关”的槽位。
         {
             const int slots = (int)vfdrender::Screen::kBandRows;
             const int added = peqconf::ensureBandSlots(g_conf, slots, kDefaultEnabledBands);
             if (added > 0)
-                fprintf(stderr, "[gui] bands: padded to %d slots (%d newly added, enabled=%d first)\n",
-                        slots, added, kDefaultEnabledBands);
+                peq_dbg("bands: padded to %d slots (%d newly added, enabled=%d first)",
+                    slots, added, kDefaultEnabledBands);
         }
         if (!g_conf.lrMode) g_conf.ch[1] = g_conf.ch[0];
         g_themeIdx    = std::clamp(g_conf.hueIdx, 0, vfdrender::kThemeCount - 1);
         g_frRangeIdx  = std::clamp(g_conf.rngIdx, 0, 4);
-        fprintf(stderr, "[gui] L=%zu R=%zu bands from %s (lr=%d bypass=%d preamp=%.1f/%.1f)\n",
+        peq_dbg("L=%zu R=%zu bands from %s (lr=%d bypass=%d preamp=%.1f/%.1f)",
                 g_conf.ch[0].size(), g_conf.ch[1].size(), g_confPath.c_str(), (int)g_conf.lrMode,
                 (int)g_conf.bypass, g_conf.preampDb[0], g_conf.preampDb[1]);
 

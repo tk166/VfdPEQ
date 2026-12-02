@@ -16,7 +16,7 @@ BIN  := $(BUILD)/peq_engine
 
 all: $(BIN)
 
-$(BUILD)/%.o: %.cpp biquad.hpp config.hpp ringbuffer.hpp
+$(BUILD)/%.o: %.cpp biquad.hpp config.hpp ringbuffer.hpp $(wildcard ../common/*.h) $(wildcard ../common/*.hpp)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

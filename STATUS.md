@@ -58,11 +58,11 @@
 ## 构建与安装
 
 ```bash
-./package.sh --build 0.3.3   # 全组件重编 + .app + DMG
+./package.sh --build 0.3.12   # 全组件重编 + .app + DMG
 sudo scripts/uninstall.sh    # 彻底卸载（清全部痕迹）
 ```
 
-### v0.3.3 包含（0.3.0 + 0.3.1 采样率/位深 + 0.3.2 minos 门禁 + 方案 C 无输入流）
+### v0.3.12 包含（0.3.0 + 0.3.1 采样率/位深 + 0.3.2 minos 门禁 + 方案 C 无输入流）
 
 | 批次 | 内容 | 验证 |
 |---|---|---|
@@ -76,7 +76,7 @@ sudo scripts/uninstall.sh    # 彻底卸载（清全部痕迹）
 
 ### 安装后自检（生命周期测试前先看这两条）
 
-1. **About 弹窗顶部应显示 `VfdPEQ v0.3.3 (app)`**（从 dev 构建启动会显示 `vdev (dev build)`）——用来确认装的不是旧二进制。
+1. **About 弹窗顶部应显示 `VfdPEQ v0.3.12 (app)`**（从 dev 构建启动会显示 `vdev (dev build)`）——用来确认装的不是旧二进制。
 2. 托盘 Device 菜单第一行 `Running: <设备>` 应等于你实际在听的那台。
 3. ⚠️ **必须从 `/Applications` 里启动后再开启 Launch at Login**（代码已加防呆：从 `/Volumes/…` 启用会被拒并弹提示）。
 4. 开机时若声音先落在另一台设备、1~3 秒后切回你的 DAC：这是「掉线记录 + 自动恢复」在工作（预期行为），不是故障。
