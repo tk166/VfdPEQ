@@ -5,7 +5,7 @@ CC      := clang
 SDK     := $(shell xcrun --show-sdk-path)
 ARCH    := arm64
 DRIVER  := VfdPEQ
-VERSION := 0.1.0
+VERSION := 0.2.0
 
 BUILD   := build
 SRC     := src/$(DRIVER).c
@@ -16,11 +16,18 @@ SRC     := src/$(DRIVER).c
 # 并可拖死 coreaudiod（实测 140% CPU 对象 churn）——诊断构建一律用 `make debug`。
 DEFINES := \
 	-DkDriver_Name='"$(DRIVER)"' \
+	-DkDevice_HasInput=0 \
+	-DkDevice2_HasInput=0 \
 	-DkPlugIn_BundleID='"dev.vfdpeq.hal"' \
 	-DkManufacturer_Name='"VfdPEQ Project"' \
 	-DkNumber_Of_Channels=2 \
 	-DkDevice_IsHidden=false \
 	-DkDevice2_IsHidden=true
+
+# 方案 C：**两台设备都不带输入流**（kDevice_HasInput=0 / kDevice2_HasInput=0）。
+#   macOS 把"打开任何音频输入流"一律算作麦克风访问：菜单栏会出现常驻麦克风占用指示，
+#   Chromium 系 App（Listen1 等）会反复弹"请求访问麦克风"。所以驱动彻底不做输入：
+#   App 渲染进来的音频由驱动直接写进共享内存（common/shm_capture.h），引擎只读共享内存。
 
 # 诊断构建开关：make debug 传入 DEBUG_BUILD=1（激活 DebugMsg/FailWithAction 的 syslog）
 ifdef DEBUG_BUILD
@@ -49,6 +56,9 @@ $(BUILD)/$(DRIVER).driver: $(SRC) resources/Info.plist
 	@mkdir -p $(BUILD)/$(DRIVER).driver/Contents/MacOS
 	$(CC) $(CFLAGS) -o $(BUILD)/$(DRIVER).driver/Contents/MacOS/$(DRIVER) $(SRC) $(LDFLAGS)
 	cp resources/Info.plist $(BUILD)/$(DRIVER).driver/Contents/Info.plist
+	# 版本号注入（原来 VERSION 变量没被用到，plist 里硬编码 0.1.0 ⇒ App 无法判新旧）
+	plutil -replace CFBundleVersion -string "$(VERSION)" $(BUILD)/$(DRIVER).driver/Contents/Info.plist
+	plutil -replace CFBundleShortVersionString -string "$(VERSION)" $(BUILD)/$(DRIVER).driver/Contents/Info.plist
 	$(MAKE) sign
 
 sign:

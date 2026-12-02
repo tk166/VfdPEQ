@@ -19,6 +19,12 @@
 #include <stdint.h>
 #include <sys/syslog.h>
 #include <Accelerate/Accelerate.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/stat.h>   /* fchmod */
+#include "../../common/shm_capture.h"   /* 方案 C：无输入流，直接写共享内存 */
 #include <Availability.h>
 
 //==================================================================================================
@@ -729,6 +735,49 @@ Done:
 
 #pragma mark Basic Operations
 
+
+// ---------------------------------------------------------------- 方案 C：抓取环
+// 驱动**不带任何输入流**（kDevice_HasInput=0 / kDevice2_HasInput=0）：只要有人打开输入流，
+// macOS 就认为"有 App 在用麦克风"——菜单栏常驻麦克风指示 + 第三方 App 反复弹权限框。
+// 改为：把 App 渲染进来的音频（WriteMix）直接写进共享内存，引擎只读它（全程无音频输入）。
+// 创建放在 Initialize（非实时上下文）；WriteMix 里只有 memcpy + 原子推进。
+static vfd_cap_header*  gCaptureRing  = NULL;
+static size_t           gCaptureBytes = 0;
+
+static void CaptureRing_Setup(void)
+{
+    if (gCaptureRing != NULL) return;
+    const uint64_t capacity = 1u << 16;                 // 65536 帧 ≈ 341 ms @192k
+    const uint32_t channels = kNumber_Of_Channels;
+    const size_t   bytes    = vfd_cap_bytes(capacity, channels);
+    // 总是新建：上一代 coreaudiod/引擎映射着的旧对象会变成孤儿（引擎靠 magic + 心跳重挂）
+    shm_unlink(VFD_CAP_NAME);
+    // ⚠️ 驱动跑在 coreaudiod 的宿主进程里（用户 _coreaudiod），引擎是普通用户进程：
+    //    所以必须 0666 + 显式 fchmod（umask 会把 0666 掩成 0644，导致引擎能读不能写 tail）。
+    int fd = shm_open(VFD_CAP_NAME, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) { syslog(LOG_ERR, "VfdPEQ: shm_open(capture) failed: %s", strerror(errno)); return; }
+    (void)fchmod(fd, 0666);
+    if (ftruncate(fd, (off_t)bytes) != 0) {
+        syslog(LOG_ERR, "VfdPEQ: ftruncate(capture) failed: %s", strerror(errno));
+        close(fd); return;
+    }
+    void* mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) { syslog(LOG_ERR, "VfdPEQ: mmap(capture) failed: %s", strerror(errno)); return; }
+    vfd_cap_header* h = (vfd_cap_header*)mem;
+    memset(h, 0, sizeof(*h));
+    h->magic           = VFD_CAP_MAGIC;
+    h->version         = VFD_CAP_VERSION;
+    h->channels        = channels;
+    h->sample_rate     = (uint32_t)gDevice_SampleRate;
+    h->capacity_frames = capacity;
+    h->epoch           = (uint64_t)mach_absolute_time();   // 出生戳（引擎据此识别对象被换掉）
+    gCaptureRing  = h;
+    gCaptureBytes = bytes;
+    syslog(LOG_NOTICE, "VfdPEQ: capture ring ready (%llu frames x %u ch @ %u Hz)",
+           (unsigned long long)capacity, channels, (unsigned)gDevice_SampleRate);
+}
+
 static OSStatus	BlackHole_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost)
 {
 	//	The job of this method is, as the name implies, to get the driver initialized. One specific
@@ -794,6 +843,8 @@ static OSStatus	BlackHole_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
     // DebugMsg("BlackHole theTimeBaseInfo.numer: %u \t theTimeBaseInfo.denom: %u", theTimeBaseInfo.numer, theTimeBaseInfo.denom);
 	
 Done:
+	// 方案 C：建立抓取环（非实时上下文，在这里做 shm 创建最安全）
+	if (theAnswer == 0) { CaptureRing_Setup(); }
 	return theAnswer;
 }
 
@@ -4517,6 +4568,8 @@ Done:
 	return theAnswer;
 }
 
+
+
 static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, AudioObjectID inStreamObjectID, UInt32 inClientID, UInt32 inOperationID, UInt32 inIOBufferFrameSize, const AudioServerPlugInIOCycleInfo* inIOCycleInfo, void* ioMainBuffer, void* ioSecondaryBuffer)
 {
 	//	This is called to actually perform a given operation. 
@@ -4591,12 +4644,21 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
             DebugMsg("BlackHole overload error. kAudioServerPlugInIOOperationWriteMix was unable to complete operation before the deadline. Try increasing the buffer frame size.");
             return kAudioHardwareUnspecifiedError;
         }
-        // TODO: Mix into the buffers but we will need to clear the buffers at some point.
-        // Issue with outputting from mirrored device and main device at the same time. Not currently mixing. 
-        
-        // Copy the buffers.
-        memcpy(gRingBuffer + ringBufferFrameLocationStart * kNumber_Of_Channels, ioMainBuffer, firstPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
-        memcpy(gRingBuffer, (Float32*)ioMainBuffer + firstPartFrameSize * kNumber_Of_Channels, secondPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+        // 方案 C：不再写 gRingBuffer（没有输入流，没人会来读它），直接写共享内存抓取环。
+        // 输出音量/静音搬到这里施加：BlackHole 原本在 ReadInput 路径上做，而那条路径已不存在。
+        // 效果不变——键盘音量键 / 界面 IN 滑块控制的仍是"进入 EQ 之前"的电平。
+        if (gCaptureRing != NULL)
+        {
+            Float32* src = (Float32*)ioMainBuffer;
+            if (kEnableVolumeControl && (gMute_Master_Value || gVolume_Master_Value != 1.0f))
+            {
+                if (gMute_Master_Value)
+                    vDSP_vclr(src, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+                else
+                    vDSP_vsmul(src, 1, &gVolume_Master_Value, src, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+            }
+            vfd_cap_write(gCaptureRing, src, inIOBufferFrameSize);
+        }
         
         // Save the last output time.
         lastOutputSampleTime = inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize;

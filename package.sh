@@ -6,7 +6,7 @@
 set -e
 
 BUILD=0
-VERSION="0.3.2"
+VERSION="0.3.3"
 for arg in "$@"; do
     case "$arg" in
         --build) BUILD=1 ;;
@@ -75,7 +75,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>LSMinimumSystemVersion</key>    <string>12.0</string>
     <key>NSHighResolutionCapable</key>   <true/>
-    <key>NSMicrophoneUsageDescription</key> <string>VfdPEQ needs to receive system audio through its virtual device for EQ processing. No real microphone is accessed.</string>
+    <!-- 方案 C：驱动不带输入流、引擎只读共享内存 ⇒ 全链路无音频输入，不需要麦克风权限 -->
     <key>NSSupportsAutomaticGraphicsSwitching</key> <true/>
 </dict>
 </plist>

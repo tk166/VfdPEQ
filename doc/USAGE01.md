@@ -13,7 +13,7 @@
 1. 打开 `VfdPEQ-<版本>.dmg`，将 **VfdPEQ** 拖入 **Applications** 文件夹。
 2. 从 启动台 / Launchpad / Applications 双击打开。
 3. 首次启动会弹出系统密码框——输入密码安装音频驱动（仅此一次）。安装后菜单栏出现 VfdPEQ 图标。
-4. 系统可能提示"peq_gui 想访问麦克风"——请点击**允许**（VfdPEQ 通过虚拟设备接收系统音频，不使用真实麦克风）。
+4. 驱动不带输入流、引擎只读共享内存，**不会请求麦克风权限**，菜单栏也不会出现麦克风占用指示。
 
 > 日常使用只需记住一件事：**菜单栏的 VfdPEQ 图标在，声音就经过 EQ**。
 
@@ -215,4 +215,4 @@ sudo /Applications/VfdPEQ.app/Contents/Resources/scripts/uninstall.sh
 
 ---
 
-*VfdPEQ v0.3.2 · https://github.com/tk166/VfdPEQ · Issue 反馈请附 `~/.vfdpeq_gui.debug.log`*
+*VfdPEQ v0.3.3 · https://github.com/tk166/VfdPEQ · Issue 反馈请附 `~/.vfdpeq_gui.debug.log`*

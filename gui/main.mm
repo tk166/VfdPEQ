@@ -507,6 +507,8 @@ static void pollAudioStateAsync() {
 static void ensureVolumeBindings() {
     static bool inLogged = false;
     if (g_inCtl.dev == kAudioObjectUnknown) {
+        // IN = "进入 EQ 之前的电平"。方案 C 里驱动没有输入流，这个音量由驱动在**写共享内存时**
+        // 用设备的 Output Volume 施加（原来 BlackHole 是在 ReadInput 路径上做），所以绑可见设备。
         g_inCtl.dev = findDeviceByName("VfdPEQ 2ch");
         g_inCtl.name = "VfdPEQ 2ch";
         if (g_inCtl.dev != kAudioObjectUnknown) {
@@ -1485,8 +1487,37 @@ static NSString* projRoot() {
     return [NSString stringWithUTF8String:(b == std::string::npos ? "." : eng.substr(0, b).c_str())];
 }
 
+static NSString* const kInstalledDriverDir = @"/Library/Audio/Plug-Ins/HAL/VfdPEQ.driver";
+
 static bool driverInstalled() {
-    return [[NSFileManager defaultManager] fileExistsAtPath:@"/Library/Audio/Plug-Ins/HAL/VfdPEQ.driver"];
+    return [[NSFileManager defaultManager] fileExistsAtPath:kInstalledDriverDir];
+}
+
+// 驱动版本（CFBundleVersion）。读不到返 nil。
+// 为什么需要：驱动拆分/修复必须能**升级**——旧逻辑只在"驱动不存在"时才安装，
+// 所以老用户永远拿不到新驱动（实测过：装了 0.1.0 后就再也不会更新）。
+static NSString* driverVersionAt(NSString* bundleDir) {
+    NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:
+        [bundleDir stringByAppendingPathComponent:@"Contents/Info.plist"]];
+    return info[@"CFBundleVersion"];
+}
+
+// 版本比较（按点分数字段，缺位补 0）——返回 YES 表示需要（重）安装
+static bool driverNeedsInstall() {
+    NSString* installed = driverVersionAt(kInstalledDriverDir);
+    if (!installed) return true;                    // 没装 / plist 坏了
+    NSString* bundled = driverVersionAt([NSString stringWithUTF8String:g_driverSrc.c_str()]);
+    if (!bundled) return true;
+    if ([installed isEqualToString:bundled]) return false;
+    NSArray* a = [installed componentsSeparatedByString:@"."];
+    NSArray* b = [bundled componentsSeparatedByString:@"."];
+    const NSUInteger n = MAX(a.count, b.count);
+    for (NSUInteger i = 0; i < n; ++i) {
+        const long va = (i < a.count) ? [[a objectAtIndex:i] integerValue] : 0;
+        const long vb = (i < b.count) ? [[b objectAtIndex:i] integerValue] : 0;
+        if (va != vb) return vb > va;               // 只有"新驱动更新"才装，降级不自动做
+    }
+    return false;
 }
 
 // debug: 引擎存活只查托盘管理的 NSTask——system("pgrep ...") 的 fork+exec+wait
@@ -1762,16 +1793,29 @@ static void coreOn() {
         system("pkill -f 'engine/build/peq_engine' 2>/dev/null");   // dev 模式
     system("pkill -f 'VfdPEQengine' 2>/dev/null");              // debug: bundle 模式引擎名   // RAII: 存在就杀
         bool ok = true;
-        if (!driverInstalled()) {   // debug: 按需安装——/tmp 安装脚本（源=随包 driver bundle）
+        if (driverNeedsInstall()) {   // 按需安装 / 升级：/tmp 脚本镜像（源 = 随包 driver bundle）
+            const bool upgrading = driverInstalled();
+            // ⚠️ 升级时必须先删旧目录：`cp -R src /Library/.../HAL/` 在目标已存在时会嵌套成
+            //    VfdPEQ.driver/VfdPEQ.driver，导致新版本静默不生效。
             NSString* sh = [NSString stringWithFormat:
+                @"rm -rf \"/Library/Audio/Plug-Ins/HAL/VfdPEQ.driver\" && "
                 @"cp -R \"%@\" /Library/Audio/Plug-Ins/HAL/ && "
-                @"chown -R root:wheel /Library/Audio/Plug-Ins/HAL/VfdPEQ.driver && "
+                @"chown -R root:wheel \"/Library/Audio/Plug-Ins/HAL/VfdPEQ.driver\" && "
                 @"killall coreaudiod 2>/dev/null; true",
                 [NSString stringWithUTF8String:g_driverSrc.c_str()]];   // debug: %@ 需 ObjC 对象（c_str() 会崩）
             NSString* shPath = @"/tmp/vfdpeq_driver_install.sh";
             [sh writeToFile:shPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            ok = runPrivilegedScript(shPath,
-                @"VfdPEQ 首次启动：安装音频驱动（VfdPEQ.virtual device）到系统");
+            NSString* msg = upgrading
+                ? [NSString stringWithFormat:@"VfdPEQ 更新音频驱动 %@ → %@",
+                       driverVersionAt(kInstalledDriverDir) ?: @"?",
+                       driverVersionAt([NSString stringWithUTF8String:g_driverSrc.c_str()]) ?: @"?"]
+                : @"VfdPEQ 首次启动：安装音频驱动（VfdPEQ.virtual device）到系统";
+            ok = runPrivilegedScript(shPath, msg);
+            peq_dbg("driver %s: installed=%s bundled=%s ok=%d",   // debug
+                    upgrading ? "upgrade" : "install",
+                    (driverVersionAt(kInstalledDriverDir) ?: @"-").UTF8String,
+                    (driverVersionAt([NSString stringWithUTF8String:g_driverSrc.c_str()]) ?: @"-").UTF8String,
+                    ok ? 1 : 0);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (g_appTerminating) return;

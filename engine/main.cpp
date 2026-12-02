@@ -9,7 +9,8 @@
 //   3. Edit peq.conf while running; settings hot-reload (~1s)
 #include <AudioToolbox/AudioToolbox.h>
 #include <mach-o/dyld.h>
-#include <mach/mach_time.h>     // 静音门控的时刻基准（mach_absolute_time）
+#include <mach/mach_time.h>
+#include <cerrno>     // 静音门控的时刻基准（mach_absolute_time）
 #include <CoreAudio/CoreAudio.h>
 #include <sys/stat.h>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include "config.hpp"
 #include "ringbuffer.hpp"
 #include "../common/shm_ring.hpp"
+#include "../common/shm_capture.h"   // 方案 C：驱动 → 引擎的音频抓取环（无输入流）
 #include "../common/dbglog.h"   // debug
 
 static constexpr size_t kRingCapacity = 1 << 17; // 131072 frames ~= 0.68s @192k
@@ -53,9 +55,11 @@ struct Engine {
     }
     time_t               confMtime  = 0;
     int                  reloadTick = 0;
-    AudioDeviceID        virtualDev = kAudioObjectUnknown;
+    AudioDeviceID        virtualDev = kAudioObjectUnknown;   // 只用于把它的标称率对齐到 192k
+    vfd_cap_header*      cap        = nullptr;   // 驱动写入的抓取环（无音频输入流）
+    uint64_t             capEpoch   = 0;         // 映射对象的出生戳（驱动重建时会变；inode 在 macOS 上恒为 0）
+    Float64              capRate    = kVirtualRate;  // 抓取流的实际采样率（正常 192k；设备改不动时自适应）
     AudioDeviceID        realDev    = kAudioObjectUnknown;
-    AudioDeviceIOProcID  inProc     = nullptr;
     AudioDeviceIOProcID  outProc    = nullptr;
     shmring::ShmFrameRing* shm      = nullptr;   // spectrum feed for the GUI
     std::string          curOutputName;          // 当前实际绑定的输出设备名
@@ -109,6 +113,30 @@ static std::string deviceName(AudioDeviceID d) {
         out = buf;
     }
     return out;
+}
+
+
+// ---------- 抓手：驱动 → 共享内存 ----------
+// 方案 C：驱动不带任何输入流（否则 macOS 认为有人用麦克风：菜单栏常驻麦克风指示 +
+// 第三方 App 弹权限框）。App 渲染进来的音频由驱动写进 /vfdpeq_capture，引擎只读它。
+static vfd_cap_header* attachCapture() {
+    int fd = shm_open(VFD_CAP_NAME, O_RDWR, 0600);
+    if (fd < 0) {
+        // 诊断：区分"驱动没建"(ENOENT) 与"权限不够"(EACCES，驱动在 coreaudiod 进程里建的对象)
+        fprintf(stderr, "[peq] shm_open(%s) failed: %s\n", VFD_CAP_NAME, strerror(errno));
+        return nullptr;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(vfd_cap_header)) { ::close(fd); return nullptr; }
+    void* mem = mmap(nullptr, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mem == MAP_FAILED) return nullptr;
+    auto* h = (vfd_cap_header*)mem;
+    if (h->magic != VFD_CAP_MAGIC || h->version != VFD_CAP_VERSION || h->channels != kChannels) {
+        munmap(mem, (size_t)st.st_size);
+        return nullptr;
+    }
+    return h;
 }
 
 static bool hasOutputStream(AudioDeviceID d) {
@@ -345,62 +373,31 @@ static constexpr double kDriftDeadband = 200.0;         // ±200 帧（≈1 ms�
 static constexpr double kDriftMaxEps   = 2e-4;          // ±200 ppm 上限（0.02% 变调，听不出）
 static constexpr double kDriftSettleSec = 40.0;         // 满偏差收敛时间（P 控制：抵消常量漂移的稳态偏差 ≈ 漂移×gain⁻¹）
 
-// ---------- input side: VfdPEQ device IOProc ----------
-static OSStatus inputProc(AudioObjectID /*inDevice*/, const AudioTimeStamp* /*now*/,
-                          const AudioBufferList* inInputData, const AudioTimeStamp* /*inTime*/,
-                          AudioBufferList* /*outOutputData*/, const AudioTimeStamp* /*outTime*/,
-                          void* client) {
-    auto* e = static_cast<Engine*>(client);
-    if (inInputData->mNumberBuffers < 1) return noErr;
-    const AudioBuffer& ab = inInputData->mBuffers[0];
-    static std::atomic<bool> printedOnce{false};
-    if (!printedOnce.exchange(true))
-        fprintf(stderr, "[dbg] input buffers=%u  ch=%u  bytes=%u\n",
-                inInputData->mNumberBuffers, ab.mNumberChannels, ab.mDataByteSize);
-    // BlackHole-style stream: Float32, channels interleaved in one buffer
-    const size_t frames = ab.mDataByteSize / (sizeof(float) * kChannels);
-    e->inCB.fetch_add(1, std::memory_order_relaxed);
-    if (ab.mNumberChannels == kChannels) {
-        const float* p = static_cast<const float*>(ab.mData);
-        float pk = e->inPeak.load(std::memory_order_relaxed);
-        float bufPk = 0.0f;   // 本缓冲自己的峰（不含历史累积）→ 静音判据
-        for (size_t i = 0; i < frames * kChannels; ++i) {
-            float a = std::fabs(p[i]);
+// ---------- 抓取：把共享内存里的音频搬进引擎的 rb（原 inputProc 的职责）----------
+static void pullCapture(Engine& e) {
+    if (e.cap == nullptr) return;
+    static thread_local std::vector<float> buf;
+    constexpr int kChunk = 8192;                       // 每次最多 8192 帧（≈43 ms @192k）
+    buf.resize((size_t)kChunk * kChannels);
+    int got = 0;
+    for (int round = 0; round < 8; ++round) {          // 最多 64k 帧/回调，够追上任何突发
+        const uint32_t n = vfd_cap_read(e.cap, buf.data(), (uint32_t)kChunk);
+        if (n == 0) break;
+        float pk = 0.0f;
+        for (size_t i = 0; i < (size_t)n * kChannels; ++i) {
+            const float a = std::fabs(buf[i]);
             if (a > pk) pk = a;
-            if (a > bufPk) bufPk = a;
         }
-        e->inPeak.store(pk, std::memory_order_relaxed);
-        // 静音门控：整块都是 0（没有应用在播）→ 不刷新"最近有声"时刻
-        if (bufPk > 1e-7f) e->lastInputAudioMs.store(monoNowMs(), std::memory_order_relaxed);
-        // ---- 漂移补偿：把 192k 输入按 (1+ε) 的微小比例重采样后写入 rb ----
-        // 虚拟设备与真实 DAC 是两套晶振（实测 ~-45 ppm ⇒ 25 ms 篮 8 分钟就吃干）。
-        // 用分数延迟线性插值补/抽极少量的样本：ε=0 时 phase 恒为 0 ⇒ out = prev，
-        // 也就是**纯直通（仅 1 样本延迟）**，不引入任何恒定失真。
-        static thread_local std::vector<float> scratch;
-        static thread_local double phase = 0.0;      // 0..1：两样本之间的相位
-        static thread_local float  prev[kChannels] = {0, 0};
-        const double eps = e->driftEps.load(std::memory_order_relaxed);
-        scratch.resize((frames + 8) * kChannels);
-        int out = 0;
-        for (size_t i = 0; i < frames; ++i) {
-            const float curL = p[i * kChannels + 0], curR = p[i * kChannels + 1];
-            while (phase < 1.0) {
-                scratch[(size_t)out * kChannels + 0] = prev[0] + (float)((curL - prev[0]) * phase);
-                scratch[(size_t)out * kChannels + 1] = prev[1] + (float)((curR - prev[1]) * phase);
-                ++out;
-                phase += 1.0 + eps;
-            }
-            phase -= 1.0;
-            prev[0] = curL; prev[1] = curR;
-        }
-        const float* wp = scratch.data();
-        const size_t wframes = (size_t)out;
-        size_t written = e->rb.write(wp, wframes);
-        e->inFramesGot.fetch_add(frames, std::memory_order_relaxed);
-        e->inFramesDropped.fetch_add(wframes - written, std::memory_order_relaxed);
-        if (e->shm) e->shm->write(p, frames);   // pre-EQ feed for GUI spectrum
+        if (pk > e.inPeak.load(std::memory_order_relaxed)) e.inPeak.store(pk, std::memory_order_relaxed);
+        // 静音门控的判据：驱动写来的到底是真音频还是零
+        if (pk > 1e-7f) e.lastInputAudioMs.store(monoNowMs(), std::memory_order_relaxed);
+        const size_t written = e.rb.write(buf.data(), n);
+        e.inFramesGot.fetch_add(n, std::memory_order_relaxed);
+        e.inFramesDropped.fetch_add(n - written, std::memory_order_relaxed);
+        if (e.shm) e.shm->write(buf.data(), n);        // GUI 频谱（EQ 之前）
+        got += (int)n;
     }
-    return noErr;
+    if (got > 0) e.inCB.fetch_add(1, std::memory_order_relaxed);
 }
 
 // ---------- SRC (Core Audio AudioConverter): rb(192k) -> target device rate ----------
@@ -448,7 +445,7 @@ static void rebuildConverter(Engine& e, Float64 targetRate) {
     std::lock_guard<std::mutex> lk(e.convMx);
     if (e.conv && e.convOutRate == targetRate) return;   // 目标 rate 未变，复用
     if (e.conv) { AudioConverterDispose(e.conv); e.conv = nullptr; }
-    AudioStreamBasicDescription inASBD = makeASBD(kVirtualRate);
+    AudioStreamBasicDescription inASBD = makeASBD(e.capRate);   // 抓取流的实际率（正常 192k）
     AudioStreamBasicDescription outASBD = makeASBD(targetRate);
     OSStatus st = AudioConverterNew(&inASBD, &outASBD, &e.conv);
     if (st != noErr) {
@@ -457,7 +454,7 @@ static void rebuildConverter(Engine& e, Float64 targetRate) {
         return;
     }
     e.convOutRate = targetRate;
-    peq_dbg("[peq] SRC converter ready: %d -> %d Hz", (int)kVirtualRate, (int)targetRate);   // debug
+    peq_dbg("[peq] SRC converter ready: %d -> %d Hz", (int)e.capRate, (int)targetRate);   // debug
 }
 
 // ---------- output side: IOProc on the REAL device ----------
@@ -470,6 +467,10 @@ static OSStatus outputDeviceProc(AudioObjectID /*inDevice*/, const AudioTimeStam
 
     AudioBuffer& ab = outOutputData->mBuffers[0];
     const UInt32 nFrames = ab.mDataByteSize / (sizeof(float) * kChannels);
+
+    // ---- 抓取：先把驱动写进共享内存的音频搬进 rb（原 inputProc 的职责；无输入流）----
+    // 放在最前面：后面的静音门控 / prefill 都依赖 rb 水位与"最近有没有真音频"。
+    pullCapture(*e);
 
     // hot-reload 已搬到主循环（200 ms 一拍）：文件 I/O + 系数重算不该在音频线程里做，
     // 而且那里拿的是**虚拟设备**的 192k 去设计系数（EQ 实际跑在输出率上）⇒ 频点会搬到 0.23×。
@@ -739,34 +740,73 @@ static void fallbackOutputDevice(Engine& e) {
     rebindToDevice(e, nd);
 }
 
-// 输入侧重绑定：虚拟设备（VfdPEQ 2ch）在 coreaudiod 重启 / 驱动重载 / 睡眠唤醒后
-// **id 会变**（名字不变）。不处理的话：输入 IOProc 挂在旧 id 上 ⇒ 引擎彻底没输入，
-// 屏一片空白、也没声音——而所有外部征兆都是“看起来还在跑”。
-// 同时必须重新对齐虚拟设备的标称采样率：重启后它会回到默认值（48k），
-// 而引擎的 SRC / 环形缓冲都按 192k 写死 ⇒ 速率失配 = 变调 + underrun。
-static void rebindInput(Engine& e, AudioDeviceID nd) {
-    if (nd == kAudioObjectUnknown) return;
-    if (e.inProc) {
-        AudioDeviceStop(e.virtualDev, e.inProc);
-        AudioDeviceDestroyIOProcID(e.virtualDev, e.inProc);
-        e.inProc = nullptr;
+// 虚拟设备（apps 往这里播放的那个）在 coreaudiod 重启 / 驱动重载 / 唤醒后会换 id、
+// 标称率也会回到默认值。引擎没有它的输入流了（见方案 C），但仍必须：
+//   ① 按名字重新找到它（只为了改采样率）；② 把它对齐回 192k（否则 App 按 44.1/48k 渲染，
+//   而我们的 SRC/抓取环全按 192k 算 ⇒ 变调）；③ 重挂抓取共享内存（驱动会重建它）。
+static void realignVirtual(Engine& e) {
+    const AudioDeviceID nd = findDeviceByName("VfdPEQ 2ch");
+    if (nd != kAudioObjectUnknown) e.virtualDev = nd;
+    if (e.virtualDev == kAudioObjectUnknown) return;
+
+    // 首选 192k（与 SRC/环的标称一致）。⚠️ 有 App 正在往设备里放音时 HAL 会拒绝改率，
+    // 这种时候**不能硬当成 192k**（否则抓 48k 却按 192k 解释 = 4 倍速）。
+    // 所以：对齐失败就跟随设备实际率，并把 SRC 按实际率重建。
+    if (alignVirtualRate(e, (Float64)kVirtualRate)) {
+        if (std::fabs(e.capRate - (Float64)kVirtualRate) > 1.0) {
+            e.capRate = (Float64)kVirtualRate;
+            rebuildConverter(e, e.convOutRate > 0 ? e.convOutRate : deviceSampleRate(e.realDev));
+            fprintf(stderr, "[peq] capture rate -> %.0f Hz (aligned)\n", e.capRate);
+        }
+        return;
     }
-    e.virtualDev = nd;
-    e.rb.discard(e.rb.level());            // 时间线不连续：旧数据作废（否则恢复时要先吐历史静音）
-    {   std::lock_guard<std::mutex> lk(e.convMx);
-        if (e.conv) AudioConverterReset(e.conv); }
-    if (AudioDeviceCreateIOProcID(nd, inputProc, &e, &e.inProc) == noErr &&
-        AudioDeviceStart(nd, e.inProc) == noErr) {
-        const bool rateOk = alignVirtualRate(e, (Float64)kVirtualRate);
-        e.lastInputAudioMs.store(0, std::memory_order_relaxed);   // 重新计静音门控
-        e.outPrimed.store(false, std::memory_order_relaxed);
-        peq_dbg("[peq] input rebound: 'VfdPEQ 2ch' id=0x%x, 192k align %s", (unsigned)nd,
-                rateOk ? "ok" : "FAILED");
-        fprintf(stderr, "[peq] input rebound (id 0x%x), 192k align %s\n", (unsigned)nd,
-                rateOk ? "ok" : "FAILED");
-    } else {
-        peq_dbg("[peq] ERROR: input rebind failed on id=0x%x", (unsigned)nd);
+    const Float64 cur = deviceSampleRate(e.virtualDev);
+    if (cur > 1.0 && std::fabs(cur - e.capRate) > 1.0) {
+        e.capRate = cur;
+        rebuildConverter(e, e.convOutRate > 0 ? e.convOutRate : deviceSampleRate(e.realDev));
+        fprintf(stderr, "[peq] capture rate -> %.0f Hz (device refused 192k; following device)\n", cur);
     }
+}
+
+// 抓取环可能被驱动重建（coreaudiod 重启）：magic 不对 / 长时间没有心跳 → 重挂
+static void refreshCapture(Engine& e) {
+    // ⚠️ 不能用"head 多久没动"判断对象是否被换掉：驱动重建环之后，如果没人消费，环会**写满**
+    //    （head 卡在 capacity），head 同样"不动"⇒ 会误判成生产者停摆并反复重挂（实测死循环）。
+    //    正确判据：名字对应的 shm 对象是否还是我们映射的那一个 —— 重建必然换 inode。
+    // 读"当前名字指向的对象"的出生戳（短暂映射头部即可）
+    uint64_t liveEpoch = 0;
+    {
+        int fd = shm_open(VFD_CAP_NAME, O_RDWR, 0600);
+        if (fd >= 0) {
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(vfd_cap_header)) {
+                void* m = mmap(nullptr, sizeof(vfd_cap_header), PROT_READ, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    const vfd_cap_header* h = (const vfd_cap_header*)m;
+                    if (h->magic == VFD_CAP_MAGIC) liveEpoch = h->epoch;
+                    munmap(m, sizeof(vfd_cap_header));
+                }
+            }
+            ::close(fd);
+        }
+    }
+    const bool objectChanged = (liveEpoch != 0 && e.capEpoch != 0 && liveEpoch != e.capEpoch);
+    const bool broken = (e.cap != nullptr && e.cap->magic != VFD_CAP_MAGIC);
+    if (e.cap != nullptr && !objectChanged && !broken) return;
+
+    if (e.cap) {
+        munmap(e.cap, vfd_cap_bytes(e.cap->capacity_frames, e.cap->channels));
+        e.cap = nullptr;
+    }
+    e.cap = attachCapture();
+    e.capEpoch = e.cap ? e.cap->epoch : 0;
+    if (e.cap == nullptr) return;
+    // 丢掉环里的残留（驱动重建后可能已经写满）：把 tail 推到 head，从"现在"开始播
+    __atomic_store_n(&e.cap->tail, __atomic_load_n(&e.cap->head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    e.rb.discard(e.rb.level());
+    e.outPrimed.store(false, std::memory_order_relaxed);
+    fprintf(stderr, "[peq] capture ring (re)attached: %llu frames (epoch %llu)\n",
+            (unsigned long long)e.cap->capacity_frames, (unsigned long long)e.capEpoch);
 }
 
 // 每 2 s 拍校验一次「当前绑定是否还成立」。
@@ -775,14 +815,8 @@ static void rebindInput(Engine& e, AudioDeviceID nd) {
 // 而旧 id 上的 IOProc 已经是死的（声音没了但无人报错）。
 static void verifyBindings(Engine& e) {
     // ① 输入侧：虚拟设备必须在，且 id / 名字与本地记录一致
-    {
-        const AudioDeviceID nd = findDeviceByName("VfdPEQ 2ch");
-        const std::string cur = (e.virtualDev != kAudioObjectUnknown) ? deviceName(e.virtualDev) : "";
-        if (nd != kAudioObjectUnknown && (nd != e.virtualDev || cur != "VfdPEQ 2ch")) {
-            peq_dbg("[peq] input id changed (0x%x -> 0x%x) -> rebind", (unsigned)e.virtualDev, (unsigned)nd);
-            rebindInput(e, nd);
-        }
-    }
+    realignVirtual(e);
+    refreshCapture(e);
     // ② 输出侧：名字还在但 id 变了 ⇒ 按名字重绑；名字都没了 ⇒ 降级
     if (e.realDev == kAudioObjectUnknown || e.curOutputName.empty()) return;
     if (time(NULL) - e.lastRebindAt.load() < 3) return;   // 刚 rebind 过：给它 3 s 静默期
@@ -816,17 +850,22 @@ int main(int argc, char** argv) {
         e.confPath = argc > 1 ? argv[1] : def;
     }
 
-    e.virtualDev = findDeviceByName("VfdPEQ 2ch");
-    // coreaudiod 重启/驱动重载后设备枚举有延迟，重试等待就绪
-    for (int i = 0; i < 10 && e.virtualDev == kAudioObjectUnknown; ++i) {
-        peq_dbg("[peq] VfdPEQ not enumerated yet, retrying (%d/10)...", i + 1);
+    // 抓取环（方案 C）：驱动在 Initialize 里创建；coreaudiod 刚重启时可能还没建好，重试
+    for (int i = 0; i < 10 && e.cap == nullptr; ++i) {
+        e.cap = attachCapture();
+        if (e.cap) e.capEpoch = e.cap->epoch;
+        if (e.cap) break;
+        peq_dbg("[peq] capture ring not ready, retrying (%d/10)...", i + 1);
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        e.virtualDev = findDeviceByName("VfdPEQ 2ch");
     }
-    if (e.virtualDev == kAudioObjectUnknown) {
-        fprintf(stderr, "ERROR: VfdPEQ 2ch device not found. Is the driver installed?\n");
+    if (e.cap == nullptr) {
+        fprintf(stderr, "ERROR: capture ring /vfdpeq_capture missing.\n");
+        fprintf(stderr, "       driver too old or not installed (needs VfdPEQ.driver >= 0.2.0).\n");
         return 1;
     }
+    fprintf(stderr, "[peq] capture ring: %llu frames, %u ch @ %u Hz\n",
+            (unsigned long long)e.cap->capacity_frames, e.cap->channels, e.cap->sample_rate);
+    e.virtualDev = findDeviceByName("VfdPEQ 2ch");   // 只用于对齐标称率
     Float64 vRate = deviceSampleRate(e.virtualDev);
 
     // ---- pick real output device: conf output_name > argv[2] > interactive ----
@@ -922,12 +961,7 @@ int main(int argc, char** argv) {
     if (AudioDeviceStart(realDev, e.outProc) != noErr) { fprintf(stderr, "ERROR: cannot start output IOProc\n"); return 1; }
     watchOutRate(e, e.realDev, true);   // 启动路径也要挂：运行中改采样率（D）全靠它
 
-    // ---- input: IOProc on VfdPEQ device ----
-    if (AudioDeviceCreateIOProcID(e.virtualDev, inputProc, &e, &e.inProc) != noErr) {
-        fprintf(stderr, "ERROR: cannot create IOProc on VfdPEQ\n");
-        return 1;
-    }
-    if (AudioDeviceStart(e.virtualDev, e.inProc) != noErr) { fprintf(stderr, "ERROR: cannot start IOProc\n"); return 1; }
+    // ---- input：方案 C —— 没有输入流，音频来自驱动写的共享内存（见 pullCapture）----
     peq_dbg("IO started: virtualDev=0x%x realDev=0x%x (%s)",   // debug
             (unsigned)e.virtualDev, (unsigned)e.realDev, deviceName(e.realDev).c_str());
 
@@ -1047,8 +1081,6 @@ int main(int argc, char** argv) {
         lastIn = inCB; lastInF = inF; lastOutU = outU; lastOutCB = outCBn;
     }
 
-    AudioDeviceStop(e.virtualDev, e.inProc);
-    AudioDeviceDestroyIOProcID(e.virtualDev, e.inProc);
     AudioDeviceStop(e.realDev, e.outProc);
     AudioDeviceDestroyIOProcID(e.realDev, e.outProc);
     if (e.shm) e.shm->destroy();
