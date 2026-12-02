@@ -6,7 +6,7 @@
 set -e
 
 BUILD=0
-VERSION="0.3.1"
+VERSION="0.3.2"
 for arg in "$@"; do
     case "$arg" in
         --build) BUILD=1 ;;
@@ -81,6 +81,33 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
+
+# ---- 发布门禁：最低系统版本 ----
+# 踩过的坑：-mmacosx-version-min 只加在编译行、没加在链接行时，.o 是 12.0 而最终
+# 二进制被 ld 写成 SDK 默认（例：26.0）⇒ macOS 15 直接报"不能与此版本的 macOS 配合使用"，
+# 而 Info.plist 里的 LSMinimumSystemVersion 完全挡不住（LaunchServices 看 Mach-O 的 minos）。
+echo "==== checking minimum OS version ===="
+MINOS_DECL="12.0"
+FAILED=0
+for b in "$APP/Contents/MacOS/peq_gui" "$APP/Contents/MacOS/VfdPEQengine" \
+         "$APP/Contents/MacOS/VfdPEQ.driver/Contents/MacOS/VfdPEQ"; do
+    [ -e "$b" ] || continue
+    M=$(vtool -show-build "$b" 2>/dev/null | awk '/minos/{print $2; exit}')
+    printf '  %-56s minos %s\n' "$(basename "$b")" "${M:-?}"
+    # 只要 minos 比声明值高就是发布事故（按主次版本号比较，忽略补丁位）
+    if [ -n "$M" ] && [ "$(printf '%s\n%s\n' "$MINOS_DECL" "$M" | sort -t. -k1,1n -k2,2n | head -1)" != "$MINOS_DECL" ]; then
+        echo "  ERROR: $b requires macOS $M > declared $MINOS_DECL" >&2
+        FAILED=1
+    fi
+done
+if [ "$FAILED" = "1" ]; then
+    echo "ERROR: minimum OS version check failed (see above)." >&2
+    echo "       fix: pass -mmacosx-version-min=$MINOS_DECL to the *link* line too (Makefiles)." >&2
+    exit 1
+fi
+grep -q "<string>$MINOS_DECL</string>" "$APP/Contents/Info.plist" \
+    || { echo "ERROR: LSMinimumSystemVersion != $MINOS_DECL" >&2; exit 1; }
+echo "  LSMinimumSystemVersion = $MINOS_DECL  (ok)"
 
 # 签名（ad-hoc）
 codesign -s - --force --deep "$APP" 2>/dev/null || codesign -s - --force "$APP"

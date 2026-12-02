@@ -9,7 +9,10 @@ CXXFLAGS := -std=c++20 -arch arm64 -O2 -Wall -Wno-unused-variable \
 	-isysroot $(SDK) -mmacosx-version-min=12.0 \
 	-I$(IMGUI) -I. -I..
 
-LDFLAGS := -framework Metal -framework MetalKit -framework QuartzCore \
+# ⚠️ -mmacosx-version-min 必须同时出现在**链接**行：只加在 CXXFLAGS 里时，
+#    目标文件 .o 是 minos 12.0，但 ld 会按 SDK 默认值写最终二进制的 LC_BUILD_VERSION
+#    ⇒ 产物 minos 26.0 ⇒ macOS 15 直接报"不能与此版本的 macOS 配合使用"（实测过）。
+LDFLAGS := -mmacosx-version-min=12.0 -framework Metal -framework MetalKit -framework QuartzCore \
 	-framework AppKit -framework GameController -framework CoreAudio -framework AudioToolbox \
 	-framework CoreFoundation -framework UniformTypeIdentifiers
 

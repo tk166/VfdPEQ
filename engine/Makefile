@@ -5,7 +5,8 @@ BUILD    := build
 
 CXXFLAGS := -std=c++20 -arch arm64 -O2 -Wall -Wextra \
 	-isysroot $(SDK) -mmacosx-version-min=12.0
-LDFLAGS  := -framework CoreAudio -framework AudioToolbox -framework CoreFoundation
+# ⚠️ 见 gui/Makefile：链接行必须也带 deployment target，否则产物 minos 会变成 SDK 版本
+LDFLAGS  := -mmacosx-version-min=12.0 -framework CoreAudio -framework AudioToolbox -framework CoreFoundation
 
 SRCS := main.cpp
 OBJS := $(SRCS:%.cpp=$(BUILD)/%.o)
