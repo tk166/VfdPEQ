@@ -215,4 +215,4 @@ sudo /Applications/VfdPEQ.app/Contents/Resources/scripts/uninstall.sh
 
 ---
 
-*VfdPEQ v0.3.0 · https://github.com/tk166/VfdPEQ · Issue 反馈请附 `~/.vfdpeq_gui.debug.log`*
+*VfdPEQ v0.3.1 · https://github.com/tk166/VfdPEQ · Issue 反馈请附 `~/.vfdpeq_gui.debug.log`*

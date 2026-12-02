@@ -73,6 +73,10 @@ static vfddsp::Analyzer  g_analyzer;
 static vfddsp::MeterBank g_meters;
 static vfdrender::Screen* g_screen = nullptr;   // 组合大屏：图形区 + 控件区
 static int  g_appliedRate = 0;                  // 分析器采样率（= 抽取后，≈48 kHz）
+// 引擎**实际跑 EQ 的采样率**（= 输出设备标称率，从 engine.status 的 output_rate 读）。
+// FR 曲线必须按这个算：biquad 的 a1/a2 与采样率归一化相关，用错率画出来的曲线
+// 会和实际听到的偏（44.1k 设备上按 48k 画 ⇒ 频点偏 8.8%）。
+static int  g_eqRate = 0;
 static uint32_t g_appliedShmRate = 0;           // 已配置过的 shm 原始率（变了才重建）
 static bool g_silentAudio = true;               // 最近一拍是否为静音（门控用）
 static vfddecim::Decimator g_decim;             // 192k → 48k 单声道抽取器
@@ -404,6 +408,9 @@ static void refreshEngineStatus() {
         if (strncmp(line, "output_name=", 12) == 0) {
             line[strcspn(line, "\r\n")] = 0;
             outName = line + 12;
+        } else if (strncmp(line, "output_rate=", 12) == 0) {
+            const int r = atoi(line + 12);
+            if (r > 0) g_eqRate = r;
         }
     }
     fclose(f);
@@ -663,9 +670,10 @@ static void vfdStepDraw(double dt) {
 
     // FR 子区：亮线 = 当前编辑声道；L/R 模式另画暗线 = 另一声道（带磷光余辉）
     if (g_frDirty) {
-        computeFR(editBands(), g_appliedRate > 0 ? g_appliedRate : 48000, g_fr);
+        const int frRate = g_eqRate > 0 ? g_eqRate : (g_appliedRate > 0 ? g_appliedRate : 48000);
+        computeFR(editBands(), frRate, g_fr);
         if (g_conf.lrMode)
-            computeFR(g_conf.ch[1 - g_curCh], g_appliedRate > 0 ? g_appliedRate : 48000, g_frOther);
+            computeFR(g_conf.ch[1 - g_curCh], frRate, g_frOther);
         g_frDirty = false;
     }
     const int pw = g_screen->plotWidth();

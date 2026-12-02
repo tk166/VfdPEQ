@@ -32,7 +32,7 @@
 cd driver  && make
 cd engine  && make
 cd gui     && make
-./package.sh --build 0.3.0   # 或 ./package.sh 0.3.0（使用现有产物）
+./package.sh --build 0.3.1   # 或 ./package.sh 0.3.1（使用现有产物）
 ```
 
 ## 卸载

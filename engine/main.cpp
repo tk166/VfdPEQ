@@ -89,6 +89,8 @@ struct Engine {
     // ε = 输入侧的微小重采样比例（|ε|≤200 ppm，音高变化 0.02% 听不出；ε=0 时纯直通）
     std::atomic<double> driftEps{0.0};
     std::atomic<double> levelEma{0.0};        // 水位 EMA（在输出回调里更新，见下）
+    // 输出设备的标称采样率在运行中被改（Audio MIDI Setup / 设备重协商 / 唤醒）⇒ 主循环重建
+    std::atomic<bool>   outRateChanged{false};
     std::atomic<float>    inPeak{0.0f}, outPeak{0.0f};
 };
 
@@ -231,6 +233,84 @@ static AudioDeviceID pickOutputDeviceInteractive(AudioDeviceID virtualDev) {
         if (chosen == kAudioObjectUnknown) printf("Invalid choice, try again.\n");
     }
     return chosen;
+}
+
+
+// ---------- 位深：把"我们只会写 float32"这件事变成契约而不是假设 ----------
+// 实测（Meizu DAC / BlackHole / 内建扬声器）HAL 给客户端的 **virtual format** 都是
+// Float32 32-bit packed 2ch，而物理格式可能是 int24 —— HAL 自己转换。
+// 所以现在"能用"，但代码从未设置或校验过；换一台 virtual format 不是 float32 的设备
+// （或第三方驱动的怪配置）就会往缓冲里写垃圾。这里显式读取 + 必要时申请 Float32。
+static bool ensureClientFloat32(AudioDeviceID dev, AudioObjectPropertyScope scope, const char* who) {
+    AudioObjectPropertyAddress sa = {kAudioDevicePropertyStreams, scope, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(dev, &sa, 0, nullptr, &sz) != noErr || sz == 0) return false;
+    const int n = (int)(sz / sizeof(AudioStreamID));
+    std::vector<AudioStreamID> streams((size_t)n);
+    if (AudioObjectGetPropertyData(dev, &sa, 0, nullptr, &sz, streams.data()) != noErr) return false;
+
+    bool allOk = true;
+    for (int i = 0; i < n; ++i) {
+        AudioObjectPropertyAddress fa = {kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal,
+                                         kAudioObjectPropertyElementMain};
+        AudioStreamBasicDescription asbd{};
+        UInt32 asz = sizeof(asbd);
+        if (AudioObjectGetPropertyData(streams[(size_t)i], &fa, 0, nullptr, &asz, &asbd) != noErr) continue;
+        const bool isFloat32 = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd.mBitsPerChannel == 32;
+        if (isFloat32 && asbd.mChannelsPerFrame == 2) {
+            peq_dbg("[fmt] %s stream %u: float32 2ch @ %.0f Hz (ok)", who, (unsigned)streams[(size_t)i],
+                    asbd.mSampleRate);
+            continue;
+        }
+        peq_dbg("[fmt] %s stream %u: NOT float32 (flags=0x%x bits=%u ch=%u) -> requesting float32 2ch",
+                who, (unsigned)streams[(size_t)i], (unsigned)asbd.mFormatFlags,
+                (unsigned)asbd.mBitsPerChannel, (unsigned)asbd.mChannelsPerFrame);
+        AudioStreamBasicDescription want{};
+        want.mSampleRate       = asbd.mSampleRate;
+        want.mFormatID         = kAudioFormatLinearPCM;
+        want.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+        want.mBytesPerPacket   = sizeof(float) * 2;
+        want.mFramesPerPacket  = 1;
+        want.mBytesPerFrame    = sizeof(float) * 2;
+        want.mChannelsPerFrame = 2;
+        want.mBitsPerChannel   = 32;
+        want.mChannelsPerFrame = 2;
+        if (AudioObjectSetPropertyData(streams[(size_t)i], &fa, 0, nullptr, sizeof(want), &want) == noErr) {
+            peq_dbg("[fmt] %s stream %u: float32 requested ok", who, (unsigned)streams[(size_t)i]);
+        } else {
+            fprintf(stderr, "[peq] WARNING: %s stream %u is not float32 and cannot be converted; "
+                            "audio output would be garbage\n", who, (unsigned)streams[(size_t)i]);
+            allOk = false;
+        }
+    }
+    return allOk;
+}
+
+// 输出设备的标称采样率变化（不是设备列表变化）——只置标志，重活在主循环做
+static OSStatus outRateChangedCb(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* client) {
+    if (client) ((Engine*)client)->outRateChanged.store(true);
+    return noErr;
+}
+static AudioObjectPropertyAddress outRateProp() {
+    return AudioObjectPropertyAddress{kAudioDevicePropertyNominalSampleRate,
+                                      kAudioObjectPropertyScopeGlobal,
+                                      kAudioObjectPropertyElementMain};
+}
+static void watchOutRate(Engine& e, AudioDeviceID dev, bool on) {
+    if (dev == kAudioObjectUnknown) return;
+    AudioObjectPropertyAddress pa = outRateProp();
+    if (on) AudioObjectAddPropertyListener(dev, &pa, outRateChangedCb, &e);
+    else    AudioObjectRemovePropertyListener(dev, &pa, outRateChangedCb, &e);
+}
+
+// EQ 系数按给定采样率重算（换设备 / 采样率变化 / conf 加载都走这里，避免三处各写一遍）
+static void redesignEq(Engine& e, Float64 rate) {
+    auto cfg = e.getCfg();
+    if (!cfg || rate < 1.0) return;
+    auto c2 = std::make_shared<PEQConfig>(*cfg);
+    c2->sampleRate = (int)rate;
+    for (auto& p : e.peq) p.prepare(c2, kChannels);
+    e.setCfg(c2);
 }
 
 // ---------- 静音门控的时刻基准 ----------
@@ -391,32 +471,9 @@ static OSStatus outputDeviceProc(AudioObjectID /*inDevice*/, const AudioTimeStam
     AudioBuffer& ab = outOutputData->mBuffers[0];
     const UInt32 nFrames = ab.mDataByteSize / (sizeof(float) * kChannels);
 
-    // hot-reload config ~1x per second
-    // ⚠️ 必须在静音门控**之前**：暂停播放时也要能热加载配置。
-    if (++e->reloadTick >= 20) {
-        e->reloadTick = 0;
-        struct stat st{};
-        // debug: 热加载检查（探针只在 mtime 变化时打，正常时静默）
-        const int stR = stat(e->confPath.c_str(), &st);
-        const bool mtimeChanged = (stR == 0 && st.st_mtime != e->confMtime);
-        if (mtimeChanged)
-            peq_dbg("reload: mtime changed %lld -> %lld",   // debug
-                    (long long)e->confMtime, (long long)st.st_mtime);
-        if (mtimeChanged) {
-            e->confMtime = st.st_mtime;
-            peq_dbg("reload: loadConfig begin");   // debug
-            if (auto cfg = loadConfig(e->confPath.c_str(), (int)deviceSampleRate(e->virtualDev))) {
-                peq_dbg("reload: loadConfig OK");   // debug
-                for (auto& p : e->peq) p.prepare(cfg, kChannels);
-                peq_dbg_set_enabled(cfg->debugLogging);   // 调试开关也随 conf 热切换
-                e->setCfg(cfg);
-                peq_dbg("[peq] config reloaded (L=%zu R=%zu lr=%d preamp=%.1f/%.1f bypass=%d)",cfg->bands[0].size(), cfg->bands[1].size(), (int)cfg->lrMode, cfg->preampDb[0], cfg->preampDb[1], (int)cfg->bypass);
-                if (!cfg->outputName.empty() && cfg->outputName != e->curOutputName)
-                    e->rebindOutput.store(true);   // 主循环里热切换（不在 IO 线程动设备）
-            }
-        }
-    }
-
+    // hot-reload 已搬到主循环（200 ms 一拍）：文件 I/O + 系数重算不该在音频线程里做，
+    // 而且那里拿的是**虚拟设备**的 192k 去设计系数（EQ 实际跑在输出率上）⇒ 频点会搬到 0.23×。
+    // 见主循环的 ① 与 tools/test_eq_rate.cpp（那条判据就是为这个 bug 立的）。
     static thread_local std::vector<float> tmp;
     tmp.resize(nFrames * kChannels);
 
@@ -588,6 +645,7 @@ static void rebindToDevice(Engine& e, AudioDeviceID nd) {
     // ① rate 已固定，无需停启腾位；② rb 持续有数据，输出 Start 无静默 IO cycles
     // （overload 风暴的诱因）；③ 减少 coreaudiod 的 IO workloop deinit/init 次数。
     // 2. 停+销毁旧输出（必须在真实设备上做，否则旧回调继续跑、和新回调抢数据）
+    if (oldDev != kAudioObjectUnknown) watchOutRate(e, oldDev, false);
     if (oldDev != kAudioObjectUnknown && e.outProc) {
         AudioDeviceStop(oldDev, e.outProc);
         AudioDeviceDestroyIOProcID(oldDev, e.outProc);
@@ -597,8 +655,13 @@ static void rebindToDevice(Engine& e, AudioDeviceID nd) {
     // debug: 3. 架构决策（用户批准）——SystemPEQ 固定 192k，不再重对齐到输出设备。
     // rate 翻转（44.1<->48）是驱动 IO 卡死 / overload 风暴 / underrun 的共同诱因。
     // 输出侧改用 Core Audio SRC 转换到目标设备采样率。
+    ensureClientFloat32(nd, kAudioObjectPropertyScopeOutput, "output");   // 位深契约（见上）
     const Float64 rRate = deviceSampleRate(nd);
-    rebuildConverter(e, rRate);   // debug: SRC converter 按（新的）目标 rate 重建
+    rebuildConverter(e, rRate);   // SRC converter 按（新的）目标 rate 重建
+    // ⚠️ EQ 系数也要按新率重算：biquad 的 a1/a2 是"以采样率归一化"的，
+    //    44.1k↔48k 换设备不重算 ⇒ 频点偏 8.8%（宿主机判据见 tools/test_eq_rate.cpp）。
+    redesignEq(e, rRate);          // 系数按新率重算（否则频点偏 8.8%）
+    peq_dbg("[peq] EQ coefficients re-designed for %d Hz", (int)rRate);
 
     // 4. 绑定并启动新输出；失败则尽力恢复旧设备
     // debug: A2——输出 Start 前 rb 水位观测（A1 后输入持续写入，水位应充足；
@@ -621,6 +684,7 @@ static void rebindToDevice(Engine& e, AudioDeviceID nd) {
 
     if (ok) {
         e.curOutputName = deviceName(e.realDev);
+        watchOutRate(e, e.realDev, true);   // 运行中改采样率也能跟上（D）
         e.lastRebindAt.store(time(NULL));   // 抑制窗：rebind 完成后 3 s 内不做失联判定（防乒乓）
         writeEngineStatus(e, (Float64)kVirtualRate, rRate);
         peq_dbg("rebind DONE: '%s' @ %.0f Hz", deviceName(e.realDev).c_str(), rRate);   // debug
@@ -844,6 +908,10 @@ int main(int argc, char** argv) {
     e.shm = shmring::ShmFrameRing::create("/vfdpeq_audio", kChannels, (uint32_t)vRate, 1 << 16);
     if (!e.shm) peq_dbg("[peq] WARNING: shm create failed, GUI spectrum unavailable");
 
+    // 位深契约：我们只会写 float32（见 ensureClientFloat32 注释），启动时就把这件事校验/声明清楚
+    ensureClientFloat32(realDev, kAudioObjectPropertyScopeOutput, "output");
+    ensureClientFloat32(e.virtualDev, kAudioObjectPropertyScopeInput, "input");
+
     // ---- output: IOProc directly on the chosen real device (no AudioUnit ambiguity) ----
     // ⚠️ realDev 必须写入 e.realDev：rebind 的停/销毁旧回调都依赖它
     e.realDev = realDev;
@@ -852,6 +920,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (AudioDeviceStart(realDev, e.outProc) != noErr) { fprintf(stderr, "ERROR: cannot start output IOProc\n"); return 1; }
+    watchOutRate(e, e.realDev, true);   // 启动路径也要挂：运行中改采样率（D）全靠它
 
     // ---- input: IOProc on VfdPEQ device ----
     if (AudioDeviceCreateIOProcID(e.virtualDev, inputProc, &e, &e.inProc) != noErr) {
@@ -875,8 +944,10 @@ int main(int argc, char** argv) {
     int verifyTick = 0;   // 绑定校验计数（每 10 拍 = 2 s，与心跳同拍）
     while (e.running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        // ① hot-reload config (IOProc 只置标志，重量级操作在此执行)
-        if (e.confReloadRequested.exchange(false)) {
+        // ① 热加载（200 ms 一拍，主循环线程）：stat + 解析 + 系数重算都在这里做。
+        //    ⚠️ 系数必须按**输出设备采样率**设计——EQ 处理的是 SRC 之后的目标率音频。
+        //    （历史 bug：这段曾在 IOProc 里用虚拟设备的 192k 设计 ⇒ 频点搬到 44.1/192 = 0.23×）
+        {
             struct stat st{};
             if (stat(e.confPath.c_str(), &st) == 0 && st.st_mtime != e.confMtime) {
                 e.confMtime = st.st_mtime;
@@ -886,9 +957,9 @@ int main(int argc, char** argv) {
                                                                                  : (Float64)kVirtualRate))) {
                     for (auto& p : e.peq) p.prepare(cfg, kChannels);
                     e.setCfg(cfg);
-                    peq_dbg("hot-reload: config reloaded (L=%zu R=%zu lr=%d preamp=%.1f/%.1f bypass=%d)",
-                            cfg->bands[0].size(), cfg->bands[1].size(), (int)cfg->lrMode,
-                            cfg->preampDb[0], cfg->preampDb[1], (int)cfg->bypass);
+                    peq_dbg("hot-reload: config reloaded (eqRate=%d Hz, L=%zu R=%zu lr=%d preamp=%.1f/%.1f bypass=%d)",
+                            cfg->sampleRate, cfg->bands[0].size(), cfg->bands[1].size(),
+                            (int)cfg->lrMode, cfg->preampDb[0], cfg->preampDb[1], (int)cfg->bypass);
                     if (!cfg->outputName.empty() && cfg->outputName != e.curOutputName) {
                         peq_dbg("hot-reload: output target changed -> rebind");   // debug
                         e.rebindOutput.store(true);
@@ -922,6 +993,21 @@ int main(int argc, char** argv) {
                 eps = std::max(-kDriftMaxEps, std::min(kDriftMaxEps, eps));
             }
             e.driftEps.store(eps, std::memory_order_relaxed);
+        }
+        // ②.6 输出设备采样率在运行中被改？（Audio MIDI Setup / 设备重协商 / 唤醒后）
+        //     不跟上的话：SRC 还按旧率产出，设备按新率消费 ⇒ 变调（44.1→48 = +8.8%）。
+        if (e.outRateChanged.exchange(false) && e.realDev != kAudioObjectUnknown) {
+            const Float64 nr = deviceSampleRate(e.realDev);
+            if (nr > 0.0 && std::fabs(nr - e.convOutRate) > 1.0) {
+                peq_dbg("[peq] output nominal rate changed %.0f -> %.0f Hz -> rebuild SRC + EQ",
+                        e.convOutRate, nr);
+                fprintf(stderr, "[peq] output rate %.0f -> %.0f Hz (SRC + EQ rebuilt)\n",
+                        e.convOutRate, nr);
+                ensureClientFloat32(e.realDev, kAudioObjectPropertyScopeOutput, "output");  // 变率后重校位深
+                rebuildConverter(e, nr);
+                redesignEq(e, nr);
+                writeEngineStatus(e, (Float64)kVirtualRate, nr);
+            }
         }
         // ③ rebind（conf 的 output_name 变化 → 引擎热切换输出设备）
         if (e.rebindOutput.exchange(false)) rebindOutputDevice(e);
