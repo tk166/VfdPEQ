@@ -356,7 +356,15 @@ public:
     }
 
     // ---- 控件区几何（供调用方摆放 ImGui 热区；格坐标，含边框）----
-    static constexpr int kBandRows = 10;      // 控件区固定 10 行 band
+    static constexpr int kBandRows = 13;           // 控件区 band 行数（= 可编辑段数；默认只开前 10 段）
+    static constexpr int kCtlH = 7;               // 控件框高（5 行字形 + 上下各 1 行边距）
+    static constexpr int kBandRowStride = kCtlH + 1;   // 相邻 band 行间距
+    // dual 布局在 **kBandRows=10** 时的屏高是 241 行（历史基准）；每多一段加 kBandRowStride 行。
+    // 调用方据此算行数，不再写死 241（否则改段数会静默错位）。
+    static constexpr int kBaseRowsAt10Bands = 241;
+    static constexpr int rowsForBands(int rows10 = 10) {
+        return kBaseRowsAt10Bands + (kBandRows - rows10) * kBandRowStride;
+    }
     static constexpr int kTopButtons = 6;     // PWR RNG INP EXP HUE FLT（声量计下方水平一排）
     static constexpr int kFrSpanRows = 61;    // FR 子区行数（47 行再加高 ~30%）
     int cellPx() const { return cell_; }
@@ -906,8 +914,7 @@ private:
     int meterTop_ = 0, meterBottom_ = 0, meterH_ = 4, meterGap_ = 1;   // 声量计区
     int dbfsTickRow_ = 0, dbfsLabelTop_ = 0;                          // 底部 dBFS 刻度
 
-    // 控件区布局（dual 模式）：顶部按钮排 + 2 行音量 + 10 行 band
-    static constexpr int kCtlH = 7;               // 控件框高（5 行字形 + 上下各 1 行边距）
+    // 控件区布局（dual 模式）：顶部按钮排 + 2 行音量 + kBandRows 行 band
     static constexpr int kSpecSpan = 50;          // 频谱子区行数
     int btnRowTop_ = 0;
     int volTop_ = 0, preampTop_ = 0, bandTop_ = 0;

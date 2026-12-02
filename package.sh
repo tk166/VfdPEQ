@@ -6,7 +6,7 @@
 set -e
 
 BUILD=0
-VERSION="0.2.1"
+VERSION="0.3.0"
 for arg in "$@"; do
     case "$arg" in
         --build) BUILD=1 ;;
@@ -49,7 +49,12 @@ cp "$ROOT/engine/build/peq_engine" "$APP/Contents/MacOS/VfdPEQengine"
 cp -R "$ROOT/driver/build/VfdPEQ.driver" "$APP/Contents/MacOS/VfdPEQ.driver"
 
 # 资源
-cp "$ROOT/engine/peq.conf"        "$APP/Contents/Resources/vfdpeq.conf"
+# 首启种子配置：优先用 assets/vfdpeq-default.conf（出厂预设，随仓库走）；
+# 老工作区没有它时退回 engine/peq.conf（本地开发配置，不保证中性）。
+SEED="$ROOT/assets/vfdpeq-default.conf"
+[ -f "$SEED" ] || SEED="$ROOT/engine/peq.conf"
+echo "seed conf: $SEED"
+cp "$SEED"                        "$APP/Contents/Resources/vfdpeq.conf"
 cp "$ROOT/assets/vfdpeq-logo.icns" "$APP/Contents/Resources/"
 cp -R "$ROOT/assets/status-png/"  "$APP/Contents/Resources/assets/status-png/"
 cp "$ROOT/scripts/install.sh" "$ROOT/scripts/uninstall.sh" "$APP/Contents/Resources/scripts/"

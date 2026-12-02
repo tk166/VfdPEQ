@@ -38,6 +38,7 @@
 #include "../common/peq_conf.hpp"
 #include "../common/shm_ring.hpp"
 #include "vfd/vfd_dsp.h"
+#include "vfd/vfd_decim.h"          // 频谱分析前的 4:1 抗混叠抽取（192k → 48k）
 #include "../common/dbglog.h"   // debug
 #include "vfd/vfd_render.h"
 
@@ -45,6 +46,7 @@
 static bool g_editFocusQueued = false;   // debug: 双击弹窗打开后自动聚焦+全选
 static double g_confAuthorityUntil = 0.0;
 static void deviceSelect(NSString* name);
+static std::string runningOutputName();   // 前置声明（DEVICE 弹菜 @L1219 先于定义使用）
 
 // ---------------------------------------------------------------- state
 static peqconf::Conf g_conf;                 // 全部持久状态（bypass/preamp/lrMode/output/bands）
@@ -70,9 +72,12 @@ static bool shmAttachLogged = false;
 static vfddsp::Analyzer  g_analyzer;
 static vfddsp::MeterBank g_meters;
 static vfdrender::Screen* g_screen = nullptr;   // 组合大屏：图形区 + 控件区
-static int  g_appliedRate = 0;
+static int  g_appliedRate = 0;                  // 分析器采样率（= 抽取后，≈48 kHz）
+static uint32_t g_appliedShmRate = 0;           // 已配置过的 shm 原始率（变了才重建）
+static bool g_silentAudio = true;               // 最近一拍是否为静音（门控用）
+static vfddecim::Decimator g_decim;             // 192k → 48k 单声道抽取器
 static std::vector<uint8_t> g_rgb, g_rgba;
-static std::vector<float>   g_mono, g_pull;
+static std::vector<float>   g_mono, g_pull, g_mono48;
 static constexpr int kPullFrames = 16384;
 
 static id<MTLTexture> g_screenTex = nil;
@@ -101,6 +106,75 @@ static int g_frRangeIdx = 3;                     // 默认 ±24dB（conf 持久�
 static int g_themeIdx = 0;                       // 磷光主题索引（conf 持久化）
 static double g_deviceSwitchingUntil = 0;        // debug: 设备切换进行中的乐观 UI 窗口
 static NSWindow* g_window = nil;                 // 导入/导出对话框的 sheet 挂靠窗口
+
+// ---------------------------------------------------------------- 能耗门控
+//   "高耗能"的三个乘数：60 fps × 每帧全档重算 × 窗口不可见也在画。
+//   这里把三件事一起治：
+//     ① 帧率上限 30（点阵屏内容 30 fps 已经够看，成本直接减半）；
+//     ② **只在内容会变时出图**（有音频 / 有鼠标键盘 / 参数在变 / 动画在收尾）；
+//     ③ 窗口不可见（隐藏或被完全遮挡）→ display link 暂停，一帧都不画。
+//   ⚠️ 判据是"变化"而不是"时间"：静音但没有鼠标的场合连命令缓冲都不提交。
+//   ⚠️ 计时用 steady_clock，不用 ImGui::GetTime()——后者靠 NewFrame 推进，
+//      暂停时它是停的，会误判"还在活跃"。
+static MTKView*  g_mtkView     = nil;
+static bool      g_viewVisible = true;          // 窗口在屏幕上（未隐藏、未被完全遮挡）
+static bool      g_guiFullRate = true;          // true = 动画档；false = 静默探针档
+static bool      g_needRedraw  = true;          // 脏标记：下一拍必须出图
+static double    g_activeUntil = 0.0;           // "内容还会变"的截止时刻（steady clock）
+static std::atomic<bool> g_inputEvent{false};   // 鼠标/键盘事件（NSEvent 监听置位）
+static constexpr int kAnimFps = 30;             // 动画档帧率
+static constexpr int kIdleFps = 4;              // 静默档：只探针（shm 有没有真音频）
+// 静音门控的迟滞（GUI 侧）：音频一停不立刻降档，先把回落动画走完。
+// 与引擎的 kSilenceGateHoldMs 一脉相承（3 s）：短切歌空档不降档、屏上不 hiccup；
+// 迟滞期过后仍由 Analyzer/MeterBank 的 settling() 接管，直到真落地板才停画。
+static constexpr double kSilenceHoldSeconds = 3.0;
+
+static double wallNow() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static void guiApplyRate() {
+    if (!g_mtkView) return;
+    g_mtkView.paused = !g_viewVisible;                                      // 不可见 → 零回调
+    g_mtkView.preferredFramesPerSecond = g_guiFullRate ? kAnimFps : kIdleFps;
+}
+static void guiSetActive() {
+    g_needRedraw = true;
+    if (!g_guiFullRate) { g_guiFullRate = true; guiApplyRate(); }
+}
+static void guiSetIdle() {
+    if (g_guiFullRate) { g_guiFullRate = false; guiApplyRate(); }
+}
+static void guiSetViewVisible(bool vis) {
+    if (g_viewVisible == vis) { if (vis) guiSetActive(); return; }
+    g_viewVisible = vis;
+    guiApplyRate();
+    if (vis) guiSetActive();
+}
+// 记录"内容还会变 N 秒"：音频在流动 / 鼠标在动 / 参数在改 / 柱体还在回落
+static void guiTouchActivity(double ahead = 1.2) {
+    g_activeUntil = std::max(g_activeUntil, wallNow() + ahead);
+    g_needRedraw = true;
+}
+static bool guiHasActivity() {
+    if (g_needRedraw) return true;
+    if (g_inputEvent.exchange(false)) return true;
+    return wallNow() < g_activeUntil;
+}
+// 只置标志、不做绘制：与 ImGui_ImplOSX 自带的监听并联（必须 return event）
+static id g_evMonitor = nil;
+static void guiInstallEventMonitor() {
+    const NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDown |
+                             NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged |
+                             NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
+                             NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
+                             NSEventMaskScrollWheel | NSEventMaskKeyDown |
+                             NSEventMaskKeyUp | NSEventMaskFlagsChanged;
+    g_evMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                        handler:^NSEvent*(NSEvent* e) {
+        g_inputEvent.store(true);
+        return e;   // ⚠️ 不能吞事件，ImGui 自己那条链还在后面
+    }];
+}
 
 // project paths, resolved relative to the executable (gui/build/peq_gui -> project root)
 static std::string g_statusPath;
@@ -316,6 +390,11 @@ static void setVolumeScalar(AudioDeviceID d, Float32 v) {
 }
 
 // read engine.status -> bind the OUT volume device
+static void tryRestoreLostOutput();
+// 记录"我们发起过的恢复尝试"——用来判定它到底落地了没有（不能只靠 conf 自己看）
+static std::string g_restoreTriedName;
+static double      g_restoreTriedAt = 0;
+
 static void refreshEngineStatus() {
     FILE* f = fopen(g_statusPath.c_str(), "r");
     if (!f) return;
@@ -328,16 +407,43 @@ static void refreshEngineStatus() {
         }
     }
     fclose(f);
-    // 引擎实际绑定与配置不一致（引擎失联自动降级后）→ 配置跟随引擎实际状态
+    const double nowI = wallNow();   // ⚠️ 不能用 ImGui::GetTime()：窗口隐藏时它不前进
+
+    // ① 我们发起的"恢复"落地了（引擎真的绑回了目标）⇒ 清理待恢复记录
+    if (!g_restoreTriedName.empty() && g_conf.restoreName == g_restoreTriedName &&
+        outName == g_restoreTriedName) {
+        g_conf.restoreName.clear();
+        g_restoreTriedName.clear();
+        g_dirtySave = true;
+        fprintf(stderr, "[gui] restore done: '%s'\n", outName.c_str());
+    }
+    // ② 发起过但引擎没绑上（设备在列表里却不可用）⇒ 放弃这次，避免反复切/反复写盘。
+    //    判据带 5 s 宽限：过短会把"热加载 + rebind"的正常耗时当成失败。
+    else if (!g_restoreTriedName.empty() && g_conf.restoreName == g_restoreTriedName &&
+             outName != g_restoreTriedName && nowI - g_restoreTriedAt > 5.0) {
+        fprintf(stderr, "[gui] restore failed: engine still on '%s' (target '%s') -> pending dropped\n",
+                outName.c_str(), g_restoreTriedName.c_str());
+        g_conf.outputName  = outName;
+        g_conf.restoreName = outName;          // 惰性：与当前相同，永不触发
+        g_restoreTriedName.clear();
+        g_dirtySave = true;
+    }
+
+    // ③ 引擎实际绑定与配置不一致（引擎失联自动降级后）→ 记下掉线前设备，配置跟随实际输出
     // debug: 权威期内跳过——deviceSelect 后引擎 status 落后于 conf 是 rebind 进行中的正常现象，
     // 此窗口内同步会把用户选择覆盖回旧设备（实测切换"失败"的根因）
-    if (ImGui::GetTime() < g_confAuthorityUntil) {
+    if (nowI < g_confAuthorityUntil) {
         peq_dbg("sync deferred: within user-authority window");   // debug
     } else if (!outName.empty() && outName != g_conf.outputName && g_conf.outputName != "OFF") {
+        // 引擎的 output 变了却与 conf 不符 ⇒ 只可能是它自己降级了（用户改 conf 时引擎跟着 conf 走）
+        if (!g_conf.outputName.empty()) g_conf.restoreName = g_conf.outputName;
         g_conf.outputName = outName;
         g_dirtySave = true;
-        fprintf(stderr, "[gui] output device config synced to engine: '%s'\n", outName.c_str());
+        fprintf(stderr, "[gui] output lost -> fell back to '%s'; pending restore '%s'\n",
+                outName.c_str(), g_conf.restoreName.c_str());
     }
+    tryRestoreLostOutput();
+
     if (!outName.empty() && outName != g_outCtl.name) {
         AudioDeviceID d = findDeviceByName(outName);
         fprintf(stderr, "[gui] engine.status: '%s' -> dev=0x%x\n", outName.c_str(), d);
@@ -407,41 +513,48 @@ static void ensureVolumeBindings() {
     }
     // 首帧立刻读 engine.status，避免 OUT 音量条在启动头 2 秒显示 N/A
     static bool firstRun = true;
-    const bool due = firstRun || ImGui::GetTime() - g_lastStatusRead > 2.0;
+    const bool due = firstRun || wallNow() - g_lastStatusRead > 2.0;
     if (due) {
         firstRun = false;
-        g_lastStatusRead = ImGui::GetTime();
+        g_lastStatusRead = wallNow();
         refreshEngineStatus();
     }
-    if (ImGui::GetTime() - g_lastVolPoll > 0.5 && !g_volEditing) {
-        g_lastVolPoll = ImGui::GetTime();
+    if (wallNow() - g_lastVolPoll > 0.5 && !g_volEditing) {
+        g_lastVolPoll = wallNow();
         pollAudioStateAsync();   // debug: 后台轮询（主线程零 CoreAudio 调用）
     }
 }
 
 // ---------------------------------------------------------------- per-frame audio -> VFD feed
-void drawControls();   // 点阵控件绘制（定义在本文件后部；vfdStep 每帧调用）
+void drawControls();   // 点阵控件绘制（定义在本文件后部；vfdStepDraw 每帧调用）
 
-static void rebuildAnalyzer(int rate) {
-    vfddsp::Config cfg;                      // 分析器默认参数（多分辨率、粉噪倾斜）
-    g_analyzer.prepare((double)rate, cfg);
-    vfddsp::MeterConfig mcfg;                // 声量计默认参数（-60dBFS、VU 0.3s）
-    g_meters.prepare((double)rate, mcfg);
-    g_appliedRate = rate;
-    fprintf(stderr, "[gui] spectrum: %d Hz, FFT %d -> %d bands\n", rate, g_analyzer.fftSize(),
+// 频谱分析口径：分析器**永远跑在抽取后的 48 kHz 上**（见 vfd_decim.h）。
+// ⚠️ 音频链路不受影响：只有"看图"这一路降采样。
+static constexpr int kSpecBands = 488;   // ≈ 4 倍显示列（122 列）；原来的 16385 是白算
+// 面板段位数（= Screen::kBandRows）与“默认开启”的段数：
+// 13 段可用，但新装/老用户都只默认开前 10 段（后 3 段是 disabled 的槽位）。
+static constexpr int kDefaultEnabledBands = 10;
+
+static void rebuildAnalyzer(int shmRate) {
+    vfddsp::Config cfg;                       // 分析器默认参数（多分辨率、粉噪倾斜）
+    cfg.maxFftOrder       = 17;               // 阶梯上限：48k 下 131072 点（0.68 s 窗）
+    cfg.stageStagger      = true;             // 各档错开刷新（每帧全算 = 白烧）
+    cfg.maxStaggerDivisor = 4;                // 最慢档 30 fps 下 133 ms 一拍（不至于"半秒跳一下"）
+    cfg.bands             = kSpecBands;       // 频段数不再跟 FFT bins 走（16385 → 488）
+    g_decim.init((double)shmRate);            // 192k → 48k（其它率按 {1,2,4,8} 自动）
+    g_analyzer.prepare(g_decim.outRate(), cfg);
+    vfddsp::MeterConfig mcfg;                 // 声量计默认参数（-60dBFS、VU 0.3s）
+    g_meters.prepare((double)shmRate, mcfg);  // 声量计仍按**原始**采样率算时间常数
+    g_appliedRate    = (int)std::lround(g_decim.outRate());
+    g_appliedShmRate = (uint32_t)shmRate;
+    fprintf(stderr, "[gui] spectrum: %d Hz -> decim %d:1 -> %.0f Hz, FFT %d -> %d bands\n",
+            shmRate, g_decim.factor(), g_decim.outRate(), g_analyzer.fftSize(),
             (int)g_analyzer.numBands());
 }
 
-static void vfdStep(double dt) {
-    // lazy init
-    if (!g_screen) {
-        // 空隙 cell:gap = 3:1（点更小、文字更小）；220 列 × 3px = 660px（≈旧 508px 的 130%）
-        // 241 行：声量计 + 按钮排 + FR(61 行) + 频谱(50 行) + 控件区（2 音量行 + 10 band 行）
-        g_screen = new vfdrender::Screen(220, 241, 3, 2, -78.0f, 0.0f);
-        g_screen->configureDual(true);   // 组合屏：顶部声量计 + 按钮排 + FR + 频谱 + 控件区
-        g_screen->setTheme((vfdrender::Theme)std::clamp(g_themeIdx, 0, vfdrender::kThemeCount - 1));
-        g_screen->setFrRange(kFrRanges[std::clamp(g_frRangeIdx, 0, 4)]);
-    }
+// 廉价的"音频拍"：抽 shm / 混单声道 / 抽取降采样 / 静音门控 / 弹道推进。
+// 静默探针档（4 fps）也只跑这一半，绝不动屏幕与纹理。
+static void vfdStepAudio(double dt) {
     if (!g_shm) {
         g_shm = shmring::ShmFrameRing::open("/vfdpeq_audio");
         if (g_shm && g_shm->ok() && !shmAttachLogged) {
@@ -455,46 +568,87 @@ static void vfdStep(double dt) {
         static uint64_t lastHead = 0;
         static double lastAdv = 0;
         const uint64_t h = g_shm->headSeq();
-        if (h != lastHead) { lastHead = h; lastAdv = ImGui::GetTime(); }
-        else if (ImGui::GetTime() - lastAdv > 2.0) {
+        if (h != lastHead) { lastHead = h; lastAdv = wallNow(); }
+        else if (wallNow() - lastAdv > 2.0) {
             fprintf(stderr, "[gui] shm stale (head frozen), re-attaching\n");
             g_shm->destroy();
             g_shm = nullptr;
-            lastAdv = ImGui::GetTime();
+            lastAdv = wallNow();
         }
     }
-    if (g_shm && g_shm->sampleRate() > 0 && g_shm->sampleRate() != (uint32_t)g_appliedRate)
+    if (g_shm && g_shm->sampleRate() > 0 && g_shm->sampleRate() != g_appliedShmRate)
         rebuildAnalyzer((int)g_shm->sampleRate());
-    if (g_appliedRate == 0) rebuildAnalyzer(48000); // engine offline: idle decay @48k
+    if (g_appliedShmRate == 0) rebuildAnalyzer(192000);   // engine offline: 按虚拟设备默认率配置
 
     g_pull.resize((size_t)kPullFrames * 2);
     g_mono.resize(kPullFrames);
 
-    // drain ALL available frames (must not fall behind, see VfdSpecturm notes)
+    // drain ALL available frames（不能落后：落后会让频谱窗跨帧拼接）
     int got = 0;
+    bool nonSilent = false;
+    g_mono48.clear();
     for (int round = 0; round < 64; ++round) {
         int n = 0;
         if (g_shm && g_shm->ok())
             n = (int)g_shm->read(g_pull.data(), kPullFrames);
         if (n <= 0) break;
-        for (int i = 0; i < n; ++i)
-            g_mono[i] = 0.5f * (g_pull[(size_t)i * 2] + g_pull[(size_t)i * 2 + 1]);
-        g_analyzer.push(g_mono.data(), n);
+        for (int i = 0; i < n; ++i) {
+            const float m = 0.5f * (g_pull[(size_t)i * 2] + g_pull[(size_t)i * 2 + 1]);
+            g_mono[i] = m;
+            if (!nonSilent && std::fabs(m) > 1e-6f) nonSilent = true;   // -120 dBFS 以下算静音
+        }
         g_meters.pushInterleaved(g_pull.data(), n, 2);
+        g_decim.process(g_mono.data(), n, g_mono48);   // 抽取照跑（≈0.6% 单核，保相位连续）
         got += n;
     }
 
-    // no audio -> pad silence so bars/peaks decay normally
-    if (got == 0) {
-        const int pad = std::max(1, std::min(kPullFrames, (int)std::lround(dt * g_appliedRate)));
-        std::fill_n(g_mono.data(), pad, 0.0f);
-        g_analyzer.push(g_mono.data(), pad);
-        std::fill_n(g_pull.data(), (size_t)pad * 2, 0.0f);
-        g_meters.pushInterleaved(g_pull.data(), pad, 2);
+    g_silentAudio = !(nonSilent && got > 0);
+    if (g_silentAudio) {
+        // 静音/无数据：只做回落，**一次 FFT 都不做**。
+        // （原先 GUI 用"补静音样本"维持回落 ⇒ 没声音时照样全档跑 FFT，是空闲高耗能的根）
+        g_analyzer.idle(dt);
+    } else {
+        g_analyzer.push(g_mono48.data(), (int)g_mono48.size());
+        g_analyzer.process(dt);
     }
-
-    g_analyzer.process(dt);
     g_meters.process(dt);
+
+    // ---- 门控的"结束迟滞" ----
+    // 有音频：保持 3 s 活跃窗口（短切歌空档里不降档 ⇒ 恢复播放时屏上不 hiccup）。
+    // 没音频：只要柱体/峰值帽/声量计还在回落就继续出图（否则会"卡在最后一帧"）。
+    if (!g_silentAudio) {
+        guiTouchActivity(kSilenceHoldSeconds);
+    } else if (g_analyzer.settling() || g_meters.settling()) {
+        guiTouchActivity(0.5);
+    }
+}
+
+// 贵的"绘制拍"：屏幕合成 + 纹理上传。只在真的要出图时被调用。
+static void vfdStepDraw(double dt) {
+    // lazy init
+    if (!g_screen) {
+        // 空隙 cell:gap = 3:1（点更小、文字更小）；220 列 × 3px = 660px（≈旧 508px 的 130%）
+        // 行数由段位数推导（Screen::rowsForBands）：13 段 = 265 行 = 795px，窗口跟着长高
+        const int rowsDual = vfdrender::Screen::rowsForBands();
+        g_screen = new vfdrender::Screen(220, rowsDual, 3, 2, -78.0f, 0.0f);
+        g_screen->configureDual(true);   // 组合屏：顶部声量计 + 按钮排 + FR + 频谱 + 控件区
+        // 布局自检（改段数/行数时最容易静默错位）：控件区顶行必须低于频谱底行。
+        // ⚠️ 必须放在 configureDual 之后：构造时 dualMode_ = false，那时 bandTop_ 还没算
+        //    （踩过：检查放在前面会报 bandTop=0 的假警报）。
+        {
+            int by0 = 0, by1 = 0;
+            g_screen->bandRowRect(0, by0, by1);
+            const int sb = g_screen->specBottomRow();
+            if (by0 <= sb + 1)
+                fprintf(stderr, "[gui] ERROR: layout overlap (rows=%d bandTop=%d specBottom=%d)\n",
+                        rowsDual, by0, sb);
+            else
+                fprintf(stderr, "[gui] layout ok: rows=%d bands=%d bandTop=%d specBottom=%d gap=%d\n",
+                        rowsDual, (int)vfdrender::Screen::kBandRows, by0, sb, by0 - sb);
+        }
+        g_screen->setTheme((vfdrender::Theme)std::clamp(g_themeIdx, 0, vfdrender::kThemeCount - 1));
+        g_screen->setFrRange(kFrRanges[std::clamp(g_frRangeIdx, 0, 4)]);
+    }
 
     g_screen->clearDynamic();
     drawControls();                                    // 控件区（框/滑块/点阵文字/辉光）
@@ -534,6 +688,12 @@ static void vfdStep(double dt) {
 
     g_screen->applyPersistence((float)std::min(dt, 0.25), 0.07f);
     g_screen->render(g_rgb);
+}
+
+// 完整一拍 = 音频 + 绘制（只在真正要出图的帧上调用）
+static void vfdStep(double dt) {
+    vfdStepAudio(dt);
+    vfdStepDraw(dt);
 }
 
 static void vfdUploadTexture(id<MTLDevice> device, vfdrender::Screen* scr, id<MTLTexture>& tex,
@@ -858,7 +1018,7 @@ void drawControls() {
     }
     drawCtlBox(rDev, g_glowVol[2].v, false);
     // debug: 切换进行中的乐观反馈（点击设备后 2.5s 窗口）
-    if (ImGui::GetTime() < g_deviceSwitchingUntil)
+    if (wallNow() < g_deviceSwitchingUntil)
         drawCtlText(rDev, "SWITCHING", kTextBase + g_glowVol[2].v * 0.4f);
     else
         drawCtlText(rDev, "DEVICE>", kTextBase + g_glowVol[2].v * 0.4f);
@@ -1064,22 +1224,45 @@ static void drawControlInteractions(double dt) {
                 for (auto dev : outputDevices()) {
                     const std::string n = deviceName(dev);
                     if (n.find("VfdPEQ") != std::string::npos) continue;  // 引擎输入通道，选它会死循环
+                    // 同名设备（实测机器上有两台 "Meizu ..."）只列一条：选择本来就是按名字，
+                    // 列两条只会让勾选/点选都变成歧义。
+                    bool dup = false;
+                    for (auto& e : devList) if (e.second == n) { dup = true; break; }
+                    if (dup) continue;
                     devList.emplace_back(dev, n);
                 }
                 devListAt = ImGui::GetTime();
             }
             ImGui::OpenPopup("devmenu");
-            peq_dbg("ui: DEVICE> menu opened (%zu devices)", devList.size());   // debug
+            peq_dbg("ui: DEVICE> menu opened (%zu devices, running='%s')", devList.size(),   // debug
+                    runningOutputName().c_str());
         }
         if (ImGui::BeginPopup("devmenu")) {
             // debug: BeginPopup 成功即记录一次（打开状态可见）
             static bool devMenuLogged = false;
             if (!devMenuLogged) { devMenuLogged = true; peq_dbg("ui: devmenu popup ACTIVE");   // debug
             }
+            // 顶部：当前**正在运行**的设备（引擎真实绑定，不是 conf 里的意图）
+            const std::string running = runningOutputName();
+            if (running.empty())
+                ImGui::TextDisabled("Running: (none)");
+            else
+                ImGui::TextDisabled("Running: %s", running.c_str());
+            ImGui::Separator();
             for (auto& kv : devList) {
-                if (ImGui::MenuItem(kv.second.c_str())) {
+                const bool isRunning = !running.empty() && kv.second == running;
+                if (ImGui::MenuItem(kv.second.c_str(), nullptr, isRunning))
                     deviceSelect([NSString stringWithUTF8String:kv.second.c_str()]);   // debug: 统一路径（SWITCHING/权威期/Core 拉起全套）
-                }
+                if (isRunning && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Currently running (engine output device)");
+            }
+            // 掉线降级后还有一台“待恢复”设备时给个提示（菜单里不重复列一项能选的）
+            if (!g_conf.restoreName.empty() && g_conf.restoreName != g_conf.outputName) {
+                ImGui::Separator();
+                const std::string hint = "will restore: " + g_conf.restoreName;
+                ImGui::MenuItem(hint.c_str(), nullptr, false, false);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("A previously lost device; switches back automatically when it reappears");
             }
             ImGui::EndPopup();
         }
@@ -1282,6 +1465,8 @@ static volatile int g_enginePid = 0;            // debug: 引擎 pid（信号 ha
 
 static void ensureSystemOutputIsPEQ();   // 前置声明（terminationHandler 里调用）
 static void deviceSelect(NSString* name);   // debug: 前置声明（DEVICE popup 选择回调）
+static std::string runningOutputName();     // 前置声明（菜单打勾用：引擎真实绑定的设备）
+static void trayUpdateIcon();               // 前置声明（tryRestoreLostOutput 里刷新托盘状态）
 static void startDrvLogStream();          // debug
 static void stopDrvLogStream();           // debug
 
@@ -1301,6 +1486,56 @@ static bool driverInstalled() {
 // RAII 语义下托盘是唯一管理者：外部 engine 会被 pkill 后由 NSTask 重启，无需检测。
 static bool engineAlive() {
     return g_engineTask && [g_engineTask isRunning];
+}
+
+// 当前**正在运行**的输出设备名。
+// 取引擎真实绑定（engine.status 的 output_name，已同步到 g_outCtl.name），
+// 而不是 conf 里的 output_name——后者在失联降级/切换进行中的 2 s 窗口里会落后，
+// 用它打勾就会出现“菜单勾着的设备其实没在响”的假象。
+// 引擎没在跑（或还没读到 status）时回落到 conf，这样菜单至少不会是空的。
+static std::string runningOutputName() {
+    if (engineAlive() && !g_outCtl.name.empty()) return g_outCtl.name;
+    if (!g_conf.outputName.empty() && g_conf.outputName != "OFF") return g_conf.outputName;
+    return "";
+}
+
+// ---------------------------------------------------------------- 掉线设备自动恢复
+//
+// 背景：引擎在输出设备**拔掉/失联**时会自己降级到另一个可用输出（不在 IO 线程动设备），
+// 而且会直接把 engine.status 的 output_name 写成那个临时设备。旧版 GUI 随即
+// 把 conf 的 output_name 改成临时设备 ⇒ **掉线前那台设备的名字从此丢了**，
+// 重连回来也不会自动切回去。
+//
+// 现在的约定（restoreName = 「掉线前设备」）：
+//   · 降级发生（引擎的 output 与 conf 不同）⇒ restoreName = conf 里的原设备，
+//     conf.outputName 跟随引擎变成临时设备（面板/菜单仍然显示真实情况）；
+//   · restoreName **不**等于当前 output 时才是一次待执行的恢复；它一旦重新出现在
+//     设备列表里（重连），GUI 把 conf.outputName 改回 restoreName ⇒ 引擎已有的
+//     "conf 变化 ⇒ hot rebind" 链路自动切回去（不新增任何设备操作路径）；
+//   · 用户手动选设备（deviceSelect）⇒ restoreName 被改写成**用户选的那台**，
+//     于是它与当前 output 相等 ⇒ 惰性记录，旧设备再插回来也不会抢走（避免误生效）。
+static void tryRestoreLostOutput() {
+    if (g_conf.restoreName.empty()) return;
+    // 已有目标（包括"用户手动选的就是它"）⇒ 无事可做
+    if (g_conf.restoreName == g_conf.outputName) return;
+    if (wallNow() < g_confAuthorityUntil) return;   // 用户/引擎正在切换中
+    if (!engineAlive() || g_coreBusy) return;              // 引擎没跑：切换没意义
+    if (g_conf.outputName == "OFF") return;                // 用户明确关了 Core
+    // 同一目标已经试过、还没落定 ⇒ 等 refreshEngineStatus 判成功/失败，不重复发
+    if (g_restoreTriedName == g_conf.restoreName) return;
+    // 设备是不是真的回来了？走缓存查找（主线程零 CoreAudio 枚举）
+    if (findDeviceByName(g_conf.restoreName) == kAudioObjectUnknown) return;
+
+    fprintf(stderr, "[gui] restore output device: '%s' -> '%s'\n",
+            g_conf.outputName.c_str(), g_conf.restoreName.c_str());
+    g_restoreTriedName = g_conf.restoreName;      // 记录本次尝试（成败由 status 回判）
+    g_restoreTriedAt   = wallNow();
+    g_deviceSwitchingUntil = wallNow() + 2.5;
+    g_confAuthorityUntil   = wallNow() + 3.0;   // 切换是我方动作，禁止 status 反写
+    g_conf.outputName = g_conf.restoreName;
+    g_dirtySave = true;
+    peqconf::save(g_confPath.c_str(), g_conf);   // 立即落盘：引擎 ≤1s 热加载后 rebind
+    trayUpdateIcon();                            // 图标切成 performing
 }
 
 // debug: 状态栏图标三态（SVG→PNG，template 模式自动适配菜单栏明暗）
@@ -1384,11 +1619,23 @@ static void stopEngineManaged() {
     g_enginePid = 0;
     if (g_engineTask) {
         [g_engineTask setTerminationHandler:nil];   // 退出过程中不再派发（防野指针回调）
-        if ([g_engineTask isRunning]) { [g_engineTask terminate]; [g_engineTask waitUntilExit]; }
+        if ([g_engineTask isRunning]) {
+            const int pid = (int)g_engineTask.processIdentifier;
+            [g_engineTask terminate];
+            // ⚠️ 不能无界 waitUntilExit：该 task 的 terminationHandler 是 dispatch 回主队列的，
+            // 主队列若在等它退出就自锁（实测：SIGTERM 退出卡死）。改为「泵 2 s 主运行循环 + SIGKILL 兜底」。
+            NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while ([g_engineTask isRunning] && [deadline timeIntervalSinceNow] > 0)
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                          beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            if ([g_engineTask isRunning]) kill(pid, SIGKILL);   // 兜底：绝不把引擎留成孤儿
+            [g_engineTask waitUntilExit];
+        }
         g_engineTask = nil;
     }
-    system("pkill -f 'engine/build/peq_engine' 2>/dev/null");   // dev 模式
-    system("pkill -f 'VfdPEQengine' 2>/dev/null");              // debug: bundle 模式引擎名
+    // 兜底清理：用**锚定**模式，否则会把命令行里恰好含这个路径的其它进程（比如 shell）也杀掉
+    system("pkill -f '^/.*/engine/build/peq_engine$' 2>/dev/null");   // dev 模式
+    system("pkill -f '^/.*/VfdPEQengine$' 2>/dev/null");              // bundle 模式引擎名
     // 引擎状态文件随引擎死亡而失效，删除防止旧 output_name 回灌配置
     NSString* statusPath = [NSString stringWithFormat:@"%s/engine.status",
                             g_confPath.substr(0, g_confPath.find_last_of('/')).c_str()];
@@ -1521,7 +1768,8 @@ static void coreOn() {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (g_appTerminating) return;
             g_coreBusy = false;
-            if (ok) { startEngineManaged(); ensureSystemOutputIsPEQ(); startDrvLogStream(); }
+            if (ok) { startEngineManaged(); ensureSystemOutputIsPEQ();
+                      if (g_conf.debugLogging) startDrvLogStream(); }   // 只有开调试时才起 log stream 子进程
             else fprintf(stderr, "[tray] core ON aborted (driver install failed)\n");
             peq_dbg("coreOn: done (ok=%d)", ok ? 1 : 0);   // debug
             trayUpdateIcon();
@@ -1546,9 +1794,14 @@ static void coreOff() {
 static void deviceSelect(NSString* name) {
     peq_dbg("deviceSelect: '%s' (engineAlive=%d coreBusy=%d driverInstalled=%d)",   // debug
             name.UTF8String, engineAlive() ? 1 : 0, g_coreBusy ? 1 : 0, driverInstalled() ? 1 : 0);
-    g_deviceSwitchingUntil = ImGui::GetTime() + 2.5;
-    g_confAuthorityUntil = ImGui::GetTime() + 3.0;   // debug
+    g_deviceSwitchingUntil = wallNow() + 2.5;
+    g_confAuthorityUntil = wallNow() + 3.0;   // debug
     g_conf.outputName = name.UTF8String;
+    // 用户手选的设备就是权威：把「掉线前设备」也改写成它。
+    // 因为此时 restoreName == outputName，待恢复条件（不等）永远不成立 ⇒
+    // 旧设备以后即使自己重连回来，也**不会**抢走用户当前的选择（避免误生效）。
+    g_conf.restoreName = g_conf.outputName;
+    g_restoreTriedName.clear();                      // 取消未完成的自动恢复尝试
     g_dirtySave = true;
     peqconf::save(g_confPath.c_str(), g_conf);      // 立即落盘（不依赖 draw 循环）
     // Core 未就绪（驱动未装/引擎未跑）→ 先拉起 Core：装驱动 + 起引擎，引擎起来后
@@ -1564,6 +1817,8 @@ static void deviceSelect(NSString* name) {
 static void deviceOff() {
     stopEngineManaged();
     g_conf.outputName.clear();
+    g_conf.restoreName.clear();   // 用户明确"关掉"：掉线待恢复也一并作废
+    g_restoreTriedName.clear();
     g_dirtySave = true;
     peqconf::save(g_confPath.c_str(), g_conf);
     trayUpdateIcon();
@@ -1581,6 +1836,23 @@ static bool launchAtLoginOn() {
 // plist 写标准 ~/Library/LaunchAgents/；sudoers 白名单已移除（驱动常驻架构下
 // 反复装卸驱动不再发生，免密装卸无意义——之前会在主线程弹管理员密码框卡死 UI）。
 static void setLaunchAtLogin(bool on) {
+    // ⚠️ 防呆：从 DMG（/Volumes/...）直接运行时启用登录项，写出的 plist 会指向
+    // 一个"拔掉后就不存在"的路径 ⇒ 下次登录什么都不启动，而且不报错（最难排查）。
+    if (on && g_guiExe.rfind("/Volumes/", 0) == 0) {
+        fprintf(stderr, "[gui] launch at login: refused (running from a mounted volume: %s)\n",
+                g_guiExe.c_str());
+        fprintf(stderr, "[gui]   install VfdPEQ into /Applications first, then enable it.\n");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert* a = [[NSAlert alloc] init];
+            a.messageText = @"请先把 VfdPEQ 安装到 /Applications";
+            a.informativeText = @"当前是从磁盘镜像（DMG）里运行的，登录项会指向拔掉后就不存在的路径。"
+                                 "\n请把 VfdPEQ.app 拖进 Applications，从那里面启动后再开启自启。";
+            [a addButtonWithTitle:@"好的"];
+            [a runModal];
+            [a release];
+        });
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         NSString* guiExe = [NSString stringWithUTF8String:g_guiExe.c_str()];
         NSString* tmpPlist = @"/tmp/vfdpeq_launchagent.plist";
@@ -1655,6 +1927,24 @@ static void imguiResetMouseAfterMenu() {
 }
 
 
+// 托盘的"显示/隐藏窗口"——抽成函数，让 SIGUSR2 测试钩子走**同一条代码路径**。
+// （以前用全屏遮窗口去近似“隐藏”，验的不是同一条路：遮挡靠 occlusionState，
+//   托盘是 orderOut + paused。两者对渲染循环的效果一样，但现在能直接触发托盘那条。）
+static void guiToggleWindow() {
+    if (g_appTerminating || !g_window) return;
+    if (g_window.isVisible) {
+        [g_window orderOut:nil];
+        guiSetViewVisible(false);   // 能耗门控 ①：隐藏后 display link 暂停，零绘制
+        fprintf(stderr, "[gui] tray: window hidden (MTKView paused, 0 draws)\n");
+    } else {
+        [g_window makeKeyAndOrderFront:nil];
+        guiSetViewVisible(true);
+        [NSApp activateIgnoringOtherApps:YES];
+        imguiResetMouseAfterMenu();   // debug: 窗口 orderOut/orderFront 后复位 ImGui 鼠标状态（同 NSMenu 吞 UP 场景）
+        fprintf(stderr, "[gui] tray: window shown\n");
+    }
+}
+
 @implementation TrayDelegate
 - (void)statusClicked {
     NSEvent* e = [NSApp currentEvent];
@@ -1666,12 +1956,8 @@ static void imguiResetMouseAfterMenu() {
         const NSPoint inBtn = NSMakePoint(screen.x - b.window.frame.origin.x,
                                           screen.y - b.window.frame.origin.y);
         [m popUpMenuPositioningItem:nil atLocation:inBtn inView:b];
-    } else if (g_window.isVisible) {
-        [g_window orderOut:nil];
     } else {
-        [g_window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-        imguiResetMouseAfterMenu();   // debug: 窗口 orderOut/orderFront 后复位 ImGui 鼠标状态（同 NSMenu 吞 UP 场景）
+        guiToggleWindow();
     }
 }
 - (void)menuNeedsUpdate:(NSMenu*)m {
@@ -1699,15 +1985,36 @@ static void imguiResetMouseAfterMenu() {
     off.target = self;
     off.state = engineAlive() ? NSControlStateValueOff : NSControlStateValueOn;
     [dev addItem:[NSMenuItem separatorItem]];
+    // 打勾用**引擎真实绑定的设备**（runningOutputName），不是 conf 里的意图：
+    // 失联降级后的 2 s 窗口里 conf 还在说旧设备，用它打勾就是假的。
+    const std::string running = runningOutputName();
+    if (g_conf.outputName != "OFF" && !running.empty()) {
+        NSMenuItem* hdr = [dev addItemWithTitle:[NSString stringWithFormat:@"Running: %s", running.c_str()]
+                                        action:nil keyEquivalent:@""];
+        hdr.enabled = NO;
+        [dev addItem:[NSMenuItem separatorItem]];
+    }
     for (auto d : outputDevices()) {
         std::string n = deviceName(d);
         if (n.find("VfdPEQ") != std::string::npos) continue;    // 引擎输入通道，排除
+        // 同名设备只列一条（选择按名字，列多条只会造成歧义）
+        bool dup = false;
+        for (NSMenuItem* it in dev.itemArray)
+            if (it.representedObject && [[it.representedObject description] isEqualToString:
+                                             [NSString stringWithUTF8String:n.c_str()]]) { dup = true; break; }
+        if (dup) continue;
         NSMenuItem* it = [dev addItemWithTitle:[NSString stringWithUTF8String:n.c_str()]
                                         action:@selector(devicePick:) keyEquivalent:@""];
         it.target = self;
         it.representedObject = [NSString stringWithUTF8String:n.c_str()];
-        it.state = (g_conf.outputName == n && engineAlive()) ? NSControlStateValueOn
-                                                             : NSControlStateValueOff;
+        it.state = (!running.empty() && running == n && engineAlive()) ? NSControlStateValueOn
+                                                                     : NSControlStateValueOff;
+    }
+    if (!g_conf.restoreName.empty() && g_conf.restoreName != g_conf.outputName) {
+        [dev addItem:[NSMenuItem separatorItem]];
+        NSMenuItem* pend = [dev addItemWithTitle:[NSString stringWithFormat:@"will restore: %s",
+                                                g_conf.restoreName.c_str()] action:nil keyEquivalent:@""];
+        pend.enabled = NO;
     }
     [m addItem:[NSMenuItem separatorItem]];
     NSMenuItem* login = [m addItemWithTitle:(launchAtLoginOn() ? @"[Enabled] Launch at login"
@@ -1833,13 +2140,7 @@ static void drawFrame(id<MTLDevice> device) {
     vfdStep(dt);
     vfdUploadTexture(device, g_screen, g_screenTex, g_rgb, g_rgba);
 
-    // debounced config save
-    if (g_dirtySave && now - g_lastSave > 0.3) {
-        if (peqconf::save(g_confPath.c_str(), g_conf)) {
-            g_dirtySave = false;
-            g_lastSave = now;
-        }
-    }
+    // 配置落盘也由心跳做（防抖 0.3 s → 最迟 1.3 s 内落盘）
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
@@ -1968,15 +2269,34 @@ static void drawFrame(id<MTLDevice> device) {
     }
 
     // 设备变化节流处理：最多每秒一次失配复查（唤醒风暴/拔插风暴合并）
-    if (g_devicesChangedFlag && now - g_lastDeviceCheck > 1.0) {
-        g_devicesChangedFlag = false;
-        g_lastDeviceCheck = now;
-        refreshDeviceCacheAsync();   // debug: 后台刷新设备缓存（主线程零 CoreAudio）
-        checkDeviceMismatch();
-    }
+    // 设备变化/配置落盘/退出请求已全部搬到 guiHousekeepTick()（1 Hz 心跳）：
+    // 那些是**控制面**逻辑，不能依赖渲染帧（窗口隐藏/遮挡时渲染是停的）。
 
     ensureVolumeBindings();
     if (!modalUp) drawControlInteractions(dt);   // sheet 期间冻结热区（见上）
+
+    // ---- 能耗门控：这一帧里"有可变内容"吗？
+    // 鼠标/滚轮/按键/输入框活动、参数改动（g_dirtySave）、悬停换列——有就续活跃窗口
+    // （悬停辉光有惯量，必须继续出图）；都没有就让 drawInMTKView 降到静默探针档。
+    {
+        const ImGuiIO& gin = ImGui::GetIO();
+        const bool inputActive = gin.MouseDelta.x != 0.0f || gin.MouseDelta.y != 0.0f ||
+                                 gin.MouseWheel != 0.0f || gin.MouseDown[0] || gin.MouseDown[1] ||
+                                 gin.MouseDown[2] || gin.WantTextInput;
+        if (inputActive || g_dirtySave) guiTouchActivity(1.5);
+        // debug: 谁在"制造变化"？每秒一条（只在 inputActive 时）
+        static double lastInLog = 0;
+        if (inputActive) {
+            const double wnow = wallNow();
+            if (wnow - lastInLog > 1.0) {
+                lastInLog = wnow;
+                peq_dbg("input-active: d=(%.3f,%.3f) wheel=%.2f down=%d%d%d text=%d dirty=%d",
+                        gin.MouseDelta.x, gin.MouseDelta.y, gin.MouseWheel, (int)gin.MouseDown[0],
+                        (int)gin.MouseDown[1], (int)gin.MouseDown[2], (int)gin.WantTextInput,
+                        (int)g_dirtySave);
+            }
+        }
+    }
 
     // debug: About 弹窗（ImGui 模态）——NSButton 在附属窗口点击后 AppKit 进入不可恢复卡死
     // （实测多轮），ImGui 内管线复用主窗口事件链，绕开 AppKit 控件层。
@@ -1985,6 +2305,18 @@ static void drawFrame(id<MTLDevice> device) {
         ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x / 2 - 140,
                                        ImGui::GetIO().DisplaySize.y / 2 - 70), ImGuiCond_Appearing);
         if (ImGui::BeginPopupModal("about##vfd", &g_aboutOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
+            // 版本号：装完之后能自证“跑的是哪个版本”（bundle 从 Info.plist 读；dev 构建无 bundle）
+            {
+                static std::string ver;
+                static bool verInit = false;
+                if (!verInit) {
+                    verInit = true;
+                    NSString* v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+                    ver = v ? std::string(v.UTF8String) : std::string("dev");
+                }
+                ImGui::TextDisabled("VfdPEQ v%s  (%s)", ver.c_str(), g_bundleMode ? "app" : "dev build");
+                ImGui::Separator();
+            }
             // debug: 仓库跳转——ImGui 层点击（NSWorkspace 打开浏览器，此前 AppKit NSButton
             // 控件层卡死与 openURL 无关，是控件事件处理层的锅）
             if (ImGui::Selectable("github.com/tk166/VfdPEQ")) {
@@ -2000,6 +2332,8 @@ static void drawFrame(id<MTLDevice> device) {
                 g_conf.debugLogging = dbg ? 1 : 0;
                 g_dirtySave = true;
                 peq_dbg_set_enabled(g_conf.debugLogging);
+                if (g_conf.debugLogging) startDrvLogStream();
+                else stopDrvLogStream();   // 常驻的 /usr/bin/log stream 也是耗电源
                 peq_dbg("debug logging %s (About)", dbg ? "ON" : "OFF (discarded)");   // debug
             }
             ImGui::TextDisabled("logs: ~/.vfdpeq_gui.debug.log");
@@ -2020,6 +2354,13 @@ static void drawFrame(id<MTLDevice> device) {
 @implementation AppView
 - (void)dealloc { [super dealloc]; }
 - (BOOL)acceptsFirstResponder { return YES; }
+// 窗口被完全遮挡 / 隐藏 / 移出屏幕 → 停掉 display link（能耗门控 ①）。
+// 注意：本类是 NSWindow 的 delegate（见 main 里的 window.delegate = view）。
+- (void)windowDidChangeOcclusionState:(NSNotification*)note {
+    (void)note;
+    const BOOL vis = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    guiSetViewVisible(vis ? true : false);
+}
 @end
 
 @interface ViewController : NSViewController <MTKViewDelegate>
@@ -2036,6 +2377,34 @@ static void drawFrame(id<MTLDevice> device) {
 }
 - (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
 - (void)drawInMTKView:(MTKView*)view {
+    // debug: 门控探针（每秒一条，仅在打开调试日志时输出）——验证"降频/不画"的判据
+    {
+        static double lastGateLog = 0;
+        const double gnow = wallNow();
+        if (gnow - lastGateLog > 1.0) {
+            lastGateLog = gnow;
+            peq_dbg("gate: vis=%d full=%d need=%d input=%d until=%+.2f silent=%d fps=%.0f occ=%d",
+                    (int)g_viewVisible, (int)g_guiFullRate, (int)g_needRedraw,
+                    (int)g_inputEvent.load(), g_activeUntil - gnow, (int)g_silentAudio,
+                    (double)view.preferredFramesPerSecond,
+                    (int)((view.window.occlusionState & NSWindowOcclusionStateVisible) != 0));
+        }
+    }
+    // ---- 能耗门控（三级） ----
+    // ① 窗口不可见 → 一帧都不画（display link 本已暂停，这里是双保险）
+    if (!g_viewVisible) return;
+    // ② 静默探针档：只推进音频拍（抽 shm / 降采样 / 静默门控），不碰屏幕与纹理
+    if (!g_guiFullRate) {
+        vfdStepAudio(1.0 / (double)kIdleFps);
+        if (!guiHasActivity()) return;
+        guiSetActive();
+    } else if (!guiHasActivity()) {
+        // ③ 动画已收尾 → 降档，并且**不提交命令缓冲**（不占用 GPU、不 present）
+        guiSetIdle();
+        return;
+    }
+    g_needRedraw = false;
+
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)view.bounds.size.width, (float)view.bounds.size.height);
     const float scale = (float)view.layer.contentsScale;
@@ -2067,17 +2436,55 @@ static void drawFrame(id<MTLDevice> device) {
 // dispatch source 执行——直接在 handler 里 dispatch_async 会撞上中断点上的
 // 运行时/堆锁导致 SIGSEGV。
 static int g_sigFd[2] = {-1, -1};
+static void guiOnWake(const char* why);   // 前置声明（SIGUSR1 模拟唤醒 + 电源通知共用）
+static void guiToggleWindow();            // 前置声明（SIGUSR2 模拟托盘隐藏/显示）
+static volatile sig_atomic_t g_sigRecv = 0;
 static void guiSignalHandler(int sig) {
-    const char* home = getenv("HOME");
-    char mpath[512]; snprintf(mpath, sizeof(mpath), "%s/.sighandler_marker", home ? home : "/tmp");
-    int mfd = open(mpath, O_WRONLY | O_CREAT | O_APPEND, 0644);   // debug
-    if (mfd >= 0) { write(mfd, "HIT\n", 4); close(mfd); }                            // debug
-    // debug: 应急兜底——直接给引擎发 SIGTERM（kill 是 signal-safe 的）。
-    // 正常退出流程由 self-pipe → 帧边界完成；这里保证即使 GUI 的退出流程
-    // 因任何原因失效（渲染循环停摆、handler 链断裂），引擎也不会变孤儿。
-    if (g_enginePid > 0) kill(g_enginePid, SIGTERM);
-    if (g_sigFd[1] >= 0) { char c = 1; ssize_t r = write(g_sigFd[1], &c, 1); (void)r; }
+    // ⚠️ 信号上下文只允许 async-signal-safe 操作：直接 write() 到 self-pipe。
+    // （旧版这里用 snprintf/getenv/open 写 marker、又 kill 引擎——在 malloc/locale
+    //   锁被中断时会死锁，而且**假如掩码被屏蔽根本不会被调用**，现在改成只 set 标志。）
+    g_sigRecv = sig;
+    if (g_sigFd[1] >= 0) {
+        // 'W' = SIGUSR1（模拟睡眠唤醒，测试钩子）；'Q' = 退出
+        char c = (sig == SIGUSR1) ? 'W' : ((sig == SIGUSR2) ? 'H' : 'Q');
+        ssize_t r = write(g_sigFd[1], &c, 1);
+        (void)r;
+    }
 }
+
+// 重新解除 SIGTERM/SIGINT 的屏蔽。
+//
+// ⚠️ 实测（lldb 读 sigprocmask）: 本进程启动后主线程掩码变成 0xFBF7FFE7（bit1/bit14 置位），
+//    而 guiSignalSetup 里刚装完 handler 时查询还是 0——也就是**外部框架（NSTask/MetalKit
+//    的 fork 保护）在之后又把它们屏蔽了**，且没还原。后果：门禁上 handler 永远不被投递，
+//    退出/重启/关机时 App 卡住不退（实测 `kill -TERM` 完全无效）。
+// 处理：启动时 + 后台拍里每秒重新 SIG_UNBLOCK（幂等、代价可忽略），不依赖谁什么时候还原。
+// 我们关心且需要“随时可投递”的信号：退出（TERM/INT）+ 生命周期测试钩子（USR1/USR2）
+static bool guiSignalsBlocked() {
+    sigset_t cur;
+    pthread_sigmask(SIG_BLOCK, NULL, &cur);
+    return sigismember(&cur, SIGTERM) == 1 || sigismember(&cur, SIGINT) == 1 ||
+           sigismember(&cur, SIGUSR1) == 1 || sigismember(&cur, SIGUSR2) == 1;
+}
+
+static bool guiUnblockSignals(const char* when) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGUSR1);   // 测试钩子也会被同一框架掩掉（实测 bit29/bit30 = 1）
+    sigaddset(&set, SIGUSR2);
+    const bool wasBlocked = guiSignalsBlocked();
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    const bool stillBlocked = guiSignalsBlocked();
+    if (wasBlocked)
+        peq_dbg("signals: %s -> re-unblock (TERM/INT/USR1/USR2, still blocked=%d)", when,   // debug
+                (int)stillBlocked);
+    if (stillBlocked)
+        fprintf(stderr, "[gui] WARNING: signals still blocked after %s\n", when);
+    return !stillBlocked;
+}
+
 static void guiSignalSetup() {
     if (pipe(g_sigFd) != 0) return;
     fcntl(g_sigFd[1], F_SETFL, O_NONBLOCK);
@@ -2086,6 +2493,35 @@ static void guiSignalSetup() {
     dispatch_source_set_event_handler(src, ^{
         // debug: 退出决策在主队列 handler 直接执行——后台窗口的渲染循环可能停摆，
         // 依赖 drawFrame 消费退出标志会永远不退出。主队列串行保证与 draw 无交错。
+        // debug: marker / 引擎 kill 从信号上下文**移到这里**（这里可以安全地做 IO）。
+        char buf[16] = {0};
+        ssize_t nr = read(g_sigFd[0], buf, sizeof(buf) - 1);
+        if (nr <= 0) nr = 0;
+        bool wakeTest = false;
+        bool toggleTest = false;
+        for (ssize_t i = 0; i < nr; ++i) {
+            if (buf[i] == 'W') wakeTest = true;
+            if (buf[i] == 'H') toggleTest = true;
+        }
+        if (toggleTest) {            // SIGUSR2 = 模拟“托盘单击隐藏/显示”（生命周期测试钩子）
+            guiToggleWindow();
+            return;
+        }
+        if (wakeTest) {               // SIGUSR1 = 模拟睡眠唤醒（生命周期测试钩子）
+            guiOnWake("SIGUSR1 (simulated)");
+            return;
+        }
+        const char* home = getenv("HOME");
+        if (getenv("HOME")) {
+            char mpath[512];
+            snprintf(mpath, sizeof(mpath), "%s/.sighandler_marker", home);
+            int mfd = open(mpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (mfd >= 0) {
+                const char* tag = (g_sigRecv == SIGTERM) ? "TERM\n" : "INT\n";
+                ssize_t wr = write(mfd, tag, strlen(tag)); (void)wr;
+                close(mfd);
+            }
+        }
         g_quitRequested = true;
         if (!g_appTerminating) {
             g_appTerminating = true;
@@ -2099,15 +2535,115 @@ static void guiSignalSetup() {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = guiSignalHandler;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGINT, &sa, nullptr) == 0 && sigaction(SIGTERM, &sa, nullptr) == 0)
-        peq_dbg("signal handlers installed (sigaction, self-pipe + engine kill)");   // debug
+    if (sigaction(SIGINT, &sa, nullptr) == 0 && sigaction(SIGTERM, &sa, nullptr) == 0 &&
+        sigaction(SIGUSR1, &sa, nullptr) == 0 && sigaction(SIGUSR2, &sa, nullptr) == 0)
+        peq_dbg("signal handlers installed (sigaction: INT/TERM/USR1)");   // debug
     else
         peq_dbg("signal handler install FAILED");   // debug
-    // debug: 检查主线程信号掩码（SIGINT 被阻塞会导致 pending 永不投递）
-    sigset_t cur;
-    pthread_sigmask(SIG_BLOCK, NULL, &cur);
-    peq_dbg("SIGINT blocked=%d SIGTERM blocked=%d",
-            sigismember(&cur, SIGINT) == 1, sigismember(&cur, SIGTERM) == 1);   // debug
+    guiUnblockSignals("boot");
+}
+
+
+// ---------------------------------------------------------------- 控制面心跳（生命周期）
+//
+// ⚠️ 这些逻辑原先全挂在 drawFrame 里。加上能耗门控（窗口隐藏/遮挡 ⇒ MTKView.paused）
+//    之后，“隐藏窗口”= 渲染回调零调用 = 设备失联恢复/状态同步/配置落盘/退出请求**全部停摆**
+//    （实测：隐藏时掉线不会触发自动恢复）。所以必须拆成本独立的 1 Hz 主队列定时器。
+static bool g_sleeping = false;
+static bool g_sigWarned = false;
+
+static void guiHousekeepTick() {
+    if (g_appTerminating) return;
+
+    // ① 信号掩码会被外部框架再次屏蔽（实测为 0xFBF7FFE7，含 TERM/INT/USR1/USR2）⇒ 每秒幂等重解
+    if (guiSignalsBlocked()) {
+        guiUnblockSignals("tick");
+        if (!g_sigWarned) {
+            g_sigWarned = true;
+            fprintf(stderr, "[gui] signals were blocked again by a framework -> re-unblocked\n");
+        }
+    }
+
+    // ② 退出请求（帧边界那条路在隐藏窗口时不会执行）
+    if (g_quitRequested && !g_appTerminating) {
+        g_appTerminating = true;
+        stopEngineManaged();
+        [NSApp terminate:nil];
+        return;
+    }
+
+    // ③ 设备变化（节流 1 s）：刷缓存 + 失配校验（内部会触发 refreshEngineStatus）
+    if (g_devicesChangedFlag && wallNow() - g_lastDeviceCheck > 1.0) {
+        g_devicesChangedFlag = false;
+        g_lastDeviceCheck = wallNow();
+        refreshDeviceCacheAsync();   // 后台刷新（主线程零 CoreAudio 枚举）
+        checkDeviceMismatch();
+    }
+
+    // ④ 引擎 status 轮询（2 s）+ 音量轮询（0.5 s）+ 「掉线前设备」自动恢复
+    ensureVolumeBindings();
+
+    // ④.5 "当前运行设备"变化时打一条（菜单打勾 / 生命周期排障都用这个口径）
+    {
+        static std::string lastRunning;
+        const std::string running = runningOutputName();
+        if (running != lastRunning) {
+            lastRunning = running;
+            fprintf(stderr, "[gui] running output = '%s' (conf='%s', pending='%s')\n",
+                    running.c_str(), g_conf.outputName.c_str(), g_conf.restoreName.c_str());
+        }
+    }
+
+    // ⑤ 配置落盘（防抖 0.3 s）
+    if (g_dirtySave && wallNow() - g_lastSave > 0.3) {
+        if (peqconf::save(g_confPath.c_str(), g_conf)) {
+            g_dirtySave = false;
+            g_lastSave = wallNow();
+        }
+    }
+}
+
+// 睡眠/唤醒：唤醒后 CoreAudio 要一会儿才稳定（设备 id 变、驱动重载），
+// 所以刷一次缓存 + 强制重读 status，并在 1 s / 3 s 后再复查两次。
+static void guiOnWake(const char* why) {
+    fprintf(stderr, "[gui] power: %s -> refresh devices/status\n", why);
+    g_sleeping = false;
+    g_devicesChangedFlag = true;
+    g_lastDeviceCheck = 0.0;      // 立刻允许处理（不等节流）
+    g_lastStatusRead  = 0.0;      // 强制重读 engine.status
+    refreshDeviceCacheAsync();
+    imguiResetMouseAfterMenu();   // 唤醒后鼠标状态复位（同 NSMenu 吞 UP 场景）
+    guiSetActive();               // 立刻恢复出图
+    for (int i = 1; i <= 3; i += 2) {   // +1 s / +3 s
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+                           if (g_appTerminating) return;
+                           g_devicesChangedFlag = true;
+                           g_lastDeviceCheck = 0.0;
+                           refreshDeviceCacheAsync();
+                       });
+    }
+}
+
+static void guiInstallHousekeeping() {
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                 dispatch_get_main_queue());
+    const uint64_t period = 1ull * NSEC_PER_SEC;
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, period), period,
+                              200ull * NSEC_PER_MSEC);   // 200 ms 容差（省电）
+    dispatch_source_set_event_handler(t, ^{ guiHousekeepTick(); });
+    dispatch_resume(t);
+
+    NSNotificationCenter* nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [nc addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil
+                 usingBlock:^(NSNotification* n) {
+                     (void)n; g_sleeping = true;
+                     fprintf(stderr, "[gui] power: will sleep\n");
+                 }];
+    [nc addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
+                 usingBlock:^(NSNotification* n) { (void)n; guiOnWake("wake"); }];
+    [nc addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:nil
+                 usingBlock:^(NSNotification* n) { (void)n; guiOnWake("screens-wake"); }];
 }
 
 @implementation AppDelegate
@@ -2116,7 +2652,8 @@ static void guiSignalSetup() {
     (void)note;
     peq_dbg("[boot 9] didFinishLaunching");   // debug
     guiSignalSetup();
-    peq_dbg("signal handlers installed (SIGINT/SIGTERM -> self-pipe + engine kill)");   // debug
+    peq_dbg("signal handlers installed (SIGINT/SIGTERM -> self-pipe)");   // debug
+    guiInstallHousekeeping();   // 控制面 1 Hz 心跳（与渲染循环无关）+ 睡眠/唤醒监听
     peq_dbg("[boot 10] traySetup");   // debug
     traySetup();
     peq_dbg("[boot 11] refreshDeviceCache");   // debug
@@ -2152,8 +2689,15 @@ int main(int argc, const char** argv) {
         resolveProjectPaths();
         g_conf = peqconf::load(g_confPath.c_str());
         peq_dbg_set_enabled(g_conf.debugLogging);   // debug: conf 的 debug_logging 字段驱动日志开关
-        if (g_conf.ch[0].empty())
-            for (int i = 0; i < 10; ++i) g_conf.ch[0].push_back(peqconf::Band{});
+        // 面板固定 13 段（= Screen::kBandRows），但**默认只开前 10 段**：
+        // 老用户的 10 段 conf 不被抢改，只多出 3 个“可启用但默认关”的槽位。
+        {
+            const int slots = (int)vfdrender::Screen::kBandRows;
+            const int added = peqconf::ensureBandSlots(g_conf, slots, kDefaultEnabledBands);
+            if (added > 0)
+                fprintf(stderr, "[gui] bands: padded to %d slots (%d newly added, enabled=%d first)\n",
+                        slots, added, kDefaultEnabledBands);
+        }
         if (!g_conf.lrMode) g_conf.ch[1] = g_conf.ch[0];
         g_themeIdx    = std::clamp(g_conf.hueIdx, 0, vfdrender::kThemeCount - 1);
         g_frRangeIdx  = std::clamp(g_conf.rngIdx, 0, 4);
@@ -2171,14 +2715,19 @@ int main(int argc, const char** argv) {
 
         peq_dbg("[boot 5] view create");   // debug
         ViewController* vc = [ViewController new];
-        NSRect rect = NSMakeRect(0, 0, 680, 750);
+        // 窗口尺寸随点阵屏自适应（行数由 band 段数推导，见 Screen::rowsForBands）
+        const int rowsDual = vfdrender::Screen::rowsForBands();
+        const int imgW = 220 * 3, imgH = rowsDual * 3;      // cell=3px
+        NSRect rect = NSMakeRect(0, 0, imgW + 20, imgH + 27);   // 左右各 10、顶部 10、底部余量
         AppView* view = [[AppView alloc] initWithFrame:rect];
         view.device = MTLCreateSystemDefaultDevice();
         view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
         view.depthStencilPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-        view.preferredFramesPerSecond = 60;
+        view.preferredFramesPerSecond = kAnimFps;   // 能耗门控 ②：30 fps 足够（原 60）
         view.commandQueue = [view.device newCommandQueue];
         view.delegate = vc;
+        g_mtkView = view;
+        guiApplyRate();                             // 帧率/暂停由门控统一管理
 
         NSWindow* window = [[NSWindow alloc] initWithContentRect:rect
                                                         styleMask:NSWindowStyleMaskTitled |
@@ -2220,6 +2769,7 @@ int main(int argc, const char** argv) {
 
         ImGui_ImplMetal_Init(view.device);
         ImGui_ImplOSX_Init(view);
+        guiInstallEventMonitor();   // 鼠标/键盘 → 置活跃标志（不拦截事件）
 
         peq_dbg("[boot 8] NSApp run");   // debug
         [NSApp run];

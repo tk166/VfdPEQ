@@ -9,6 +9,7 @@
 //   3. Edit peq.conf while running; settings hot-reload (~1s)
 #include <AudioToolbox/AudioToolbox.h>
 #include <mach-o/dyld.h>
+#include <mach/mach_time.h>     // 静音门控的时刻基准（mach_absolute_time）
 #include <CoreAudio/CoreAudio.h>
 #include <sys/stat.h>
 #include <atomic>
@@ -66,8 +67,28 @@ struct Engine {
     AudioConverterRef    conv        = nullptr;
     Float64              convOutRate = 0.0;      // converter 当前输出采样率（变化时重建）
     std::mutex           convMx;                 // converter 重建与 outProc 使用的互斥
+    // ---- 静音门控 ----
+    // 没有应用在播时（输入 IOProc 收到的整块都是 0），192k→目标率的 SRC、EQ、峰值
+    // 三件事原先一直空跑。用"最近一次有真实音频的时刻"作为判据：超过 100 ms 就
+    // 直接输出静音，整段处理器跳过（音频图里的一小段静音，听不出差别）。
+    std::atomic<uint64_t> lastInputAudioMs{0};   // 最近一次非静音输入（mach_absolute_time → ms）
+    std::atomic<uint64_t> outGatedCb{0};         // 被门控跳过的输出回调数（诊断用）
+    std::atomic<bool>     gated{false};          // 当前是否处于静音门控中（用于"进门控时复位 SRC"）
     // debug counters
     std::atomic<uint64_t> inCB{0}, inFramesGot{0}, inFramesDropped{0}, outUnderrunFrames{0}, outCB{0};
+    // ⚠️ 隐藏欠载：convInputCb 在 rb 不够时会**静默补零**并返回满帧数，
+    //    所以 outUnderrunFrames 永远看不到它（仪器盲区）。这里单独计"被补零的帧数"。
+    std::atomic<uint64_t> convStarvedFrames{0};
+    // rb 水位（每个输出回调采样 min/max，心跳里打印并清零）——抖动/前馈不足的直接依据
+    std::atomic<size_t>   rbMin{0}, rbMax{0};
+    // 抖动缓冲是否已攒够（攒够之前输出静音、不抽 rb）
+    std::atomic<bool>     outPrimed{false};
+    std::atomic<uint64_t> primeWaits{0};      // 为了攒缓冲而输出的静音拍数（诊断）
+    std::atomic<uint64_t> lowWaterHits{0};    // 水位掉到 kPrefillLowWater 以下的次数（漂移预警）
+    // ---- 漂移补偿（两套晶振，实测 ~-45 ppm）----
+    // ε = 输入侧的微小重采样比例（|ε|≤200 ppm，音高变化 0.02% 听不出；ε=0 时纯直通）
+    std::atomic<double> driftEps{0.0};
+    std::atomic<double> levelEma{0.0};        // 水位 EMA（在输出回调里更新，见下）
     std::atomic<float>    inPeak{0.0f}, outPeak{0.0f};
 };
 
@@ -212,6 +233,38 @@ static AudioDeviceID pickOutputDeviceInteractive(AudioDeviceID virtualDev) {
     return chosen;
 }
 
+// ---------- 静音门控的时刻基准 ----------
+// mach_absolute_time 是音频实时线程里最便宜的时间源（无 syscall）
+static uint64_t monoNowMs() {
+    static const double kNsPerTick = [] {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        return (double)tb.numer / (double)(tb.denom > 0 ? tb.denom : 1);
+    }();
+    return (uint64_t)((double)mach_absolute_time() * kNsPerTick / 1e6);
+}
+// 静音门控的**结束迟滞**：输入静默超过这个时长才真的关门。
+// 为什么是 3 s（而不是 100 ms）：
+//   ① 切歌/暂停/换曲之间常有 0.5~2 s 的零样本空档，100 ms 就会"关门"⇒
+//      进门控要 `AudioConverterReset` + 抽干 rb，恢复时就是一下 kick；
+//   ② GUI 的峰值帽回落是 21 dB/s（满刻度到地板 ~3.7 s），门关早了屏上会
+//      "卡在最后一帧"（见 Analyzer::settling / MeterBank::settling 那条判据）；
+//   ③ 代价可控：门控前的那 3 s 只是照常跑 SRC/EQ（约 1.3% 单核），
+//      真正的长静音（>3 s）依旧归零。
+static constexpr uint64_t kSilenceGateHoldMs = 3000;
+
+// ---- 抖动缓冲（prefill）----
+// 实测症状：rb 水位全程 0~512 帧（0~2.7 ms）= 零缓冲垫 ⇒ 输入侧每 2.7 ms 才来一块，
+// 输出侧一次抽 4.35 块的量，任何调度抖动都让 convInputCb 静默补零 ⇒ 听感"轻微炒豆/啪嗒"
+// （而 drop/underrun 计数器全是 0，因为它不丢样本数、只丢内容）。
+// 做法：先把 rb 攒到 kPrefillFrames 再开始向输出设备供流（攒的时候输出静音）。
+// 代价：起播多 ~25 ms 延迟（一次性）；换来的是一条真正有弹性的抖动缓冲。
+static constexpr size_t kPrefillFrames = 4800;          // 4800/192k = 25 ms
+static constexpr size_t kPrefillLowWater = 2400;        // 低于此水位说明在挨饿（诊断用）
+static constexpr double kDriftDeadband = 200.0;         // ±200 帧（≈1 ms）内不纠偏（死区，防抖）
+static constexpr double kDriftMaxEps   = 2e-4;          // ±200 ppm 上限（0.02% 变调，听不出）
+static constexpr double kDriftSettleSec = 40.0;         // 满偏差收敛时间（P 控制：抵消常量漂移的稳态偏差 ≈ 漂移×gain⁻¹）
+
 // ---------- input side: VfdPEQ device IOProc ----------
 static OSStatus inputProc(AudioObjectID /*inDevice*/, const AudioTimeStamp* /*now*/,
                           const AudioBufferList* inInputData, const AudioTimeStamp* /*inTime*/,
@@ -230,21 +283,48 @@ static OSStatus inputProc(AudioObjectID /*inDevice*/, const AudioTimeStamp* /*no
     if (ab.mNumberChannels == kChannels) {
         const float* p = static_cast<const float*>(ab.mData);
         float pk = e->inPeak.load(std::memory_order_relaxed);
+        float bufPk = 0.0f;   // 本缓冲自己的峰（不含历史累积）→ 静音判据
         for (size_t i = 0; i < frames * kChannels; ++i) {
             float a = std::fabs(p[i]);
             if (a > pk) pk = a;
+            if (a > bufPk) bufPk = a;
         }
         e->inPeak.store(pk, std::memory_order_relaxed);
-        size_t written = e->rb.write(static_cast<const float*>(ab.mData), frames);
+        // 静音门控：整块都是 0（没有应用在播）→ 不刷新"最近有声"时刻
+        if (bufPk > 1e-7f) e->lastInputAudioMs.store(monoNowMs(), std::memory_order_relaxed);
+        // ---- 漂移补偿：把 192k 输入按 (1+ε) 的微小比例重采样后写入 rb ----
+        // 虚拟设备与真实 DAC 是两套晶振（实测 ~-45 ppm ⇒ 25 ms 篮 8 分钟就吃干）。
+        // 用分数延迟线性插值补/抽极少量的样本：ε=0 时 phase 恒为 0 ⇒ out = prev，
+        // 也就是**纯直通（仅 1 样本延迟）**，不引入任何恒定失真。
+        static thread_local std::vector<float> scratch;
+        static thread_local double phase = 0.0;      // 0..1：两样本之间的相位
+        static thread_local float  prev[kChannels] = {0, 0};
+        const double eps = e->driftEps.load(std::memory_order_relaxed);
+        scratch.resize((frames + 8) * kChannels);
+        int out = 0;
+        for (size_t i = 0; i < frames; ++i) {
+            const float curL = p[i * kChannels + 0], curR = p[i * kChannels + 1];
+            while (phase < 1.0) {
+                scratch[(size_t)out * kChannels + 0] = prev[0] + (float)((curL - prev[0]) * phase);
+                scratch[(size_t)out * kChannels + 1] = prev[1] + (float)((curR - prev[1]) * phase);
+                ++out;
+                phase += 1.0 + eps;
+            }
+            phase -= 1.0;
+            prev[0] = curL; prev[1] = curR;
+        }
+        const float* wp = scratch.data();
+        const size_t wframes = (size_t)out;
+        size_t written = e->rb.write(wp, wframes);
         e->inFramesGot.fetch_add(frames, std::memory_order_relaxed);
-        e->inFramesDropped.fetch_add(frames - written, std::memory_order_relaxed);
+        e->inFramesDropped.fetch_add(wframes - written, std::memory_order_relaxed);
         if (e->shm) e->shm->write(p, frames);   // pre-EQ feed for GUI spectrum
     }
     return noErr;
 }
 
 // ---------- SRC (Core Audio AudioConverter): rb(192k) -> target device rate ----------
-struct ConvCtx { FrameRingBuffer* rb; };
+struct ConvCtx { FrameRingBuffer* rb; Engine* eng; };
 
 // AudioConverter 的输入回调：按需从 rb 拉取 192k 帧；欠载填静音（保持转换节奏）
 static OSStatus convInputCb(AudioConverterRef /*conv*/, UInt32* ioNumPackets,
@@ -257,8 +337,11 @@ static OSStatus convInputCb(AudioConverterRef /*conv*/, UInt32* ioNumPackets,
     const UInt32 n = wantFrames < capFrames ? wantFrames : capFrames;
     float* dst = static_cast<float*>(ab.mData);
     const size_t got = ctx->rb->read(dst, n);
-    if (got < n)  // underrun: 静音补齐，converter 节奏不受影响
+    if (got < n) {  // 欠载：静音补齐，converter 节奏不受影响
         std::memset(dst + got * kChannels, 0, (n - got) * kChannels * sizeof(float));
+        // ⚠️ 这才是真正的"掉样本"：不计数的话，听感上的嗒嗒声查不出根
+        if (ctx->eng) ctx->eng->convStarvedFrames.fetch_add(n - got, std::memory_order_relaxed);
+    }
     ab.mNumberChannels   = kChannels;
     ab.mDataByteSize     = n * kChannels * sizeof(float);
     *ioNumPackets        = n;
@@ -308,14 +391,81 @@ static OSStatus outputDeviceProc(AudioObjectID /*inDevice*/, const AudioTimeStam
     AudioBuffer& ab = outOutputData->mBuffers[0];
     const UInt32 nFrames = ab.mDataByteSize / (sizeof(float) * kChannels);
 
+    // hot-reload config ~1x per second
+    // ⚠️ 必须在静音门控**之前**：暂停播放时也要能热加载配置。
+    if (++e->reloadTick >= 20) {
+        e->reloadTick = 0;
+        struct stat st{};
+        // debug: 热加载检查（探针只在 mtime 变化时打，正常时静默）
+        const int stR = stat(e->confPath.c_str(), &st);
+        const bool mtimeChanged = (stR == 0 && st.st_mtime != e->confMtime);
+        if (mtimeChanged)
+            peq_dbg("reload: mtime changed %lld -> %lld",   // debug
+                    (long long)e->confMtime, (long long)st.st_mtime);
+        if (mtimeChanged) {
+            e->confMtime = st.st_mtime;
+            peq_dbg("reload: loadConfig begin");   // debug
+            if (auto cfg = loadConfig(e->confPath.c_str(), (int)deviceSampleRate(e->virtualDev))) {
+                peq_dbg("reload: loadConfig OK");   // debug
+                for (auto& p : e->peq) p.prepare(cfg, kChannels);
+                peq_dbg_set_enabled(cfg->debugLogging);   // 调试开关也随 conf 热切换
+                e->setCfg(cfg);
+                peq_dbg("[peq] config reloaded (L=%zu R=%zu lr=%d preamp=%.1f/%.1f bypass=%d)",cfg->bands[0].size(), cfg->bands[1].size(), (int)cfg->lrMode, cfg->preampDb[0], cfg->preampDb[1], (int)cfg->bypass);
+                if (!cfg->outputName.empty() && cfg->outputName != e->curOutputName)
+                    e->rebindOutput.store(true);   // 主循环里热切换（不在 IO 线程动设备）
+            }
+        }
+    }
+
     static thread_local std::vector<float> tmp;
     tmp.resize(nFrames * kChannels);
+
+    // ---- 静音门控 ----
+    // 输入连续 kSilenceGateHoldMs 没有真实音频 ⇒ 直接吐静音，整段处理器（SRC/EQ/峰值）跳过。
+    // ⚠️ 3 s 迟滞：短切歌空档不进这个分支（否则 SRC 复位造成的 transient = 听感上的 kick）。
+    // ⚠️ 必须把 rb 抽干：否则门控期间 rb 会被静音填满（最多 0.68 s），
+    //    恢复播放时先吐出这一段历史静音 = 起播延迟。
+    if (monoNowMs() - e->lastInputAudioMs.load(std::memory_order_relaxed) > kSilenceGateHoldMs) {
+        if (!e->gated.exchange(true)) {
+            // 刚进入门控：复位 SRC 的内部延迟线，避免恢复播放时把"上一段的尾巴"混进第一拍
+            std::lock_guard<std::mutex> lk(e->convMx);
+            if (e->conv) AudioConverterReset(e->conv);
+        }
+        e->outGatedCb.fetch_add(1, std::memory_order_relaxed);
+        e->outPrimed.store(false, std::memory_order_relaxed);   // 重新起播要重新攒抖动缓冲
+        e->rb.discard(e->rb.level());
+        e->outCB.fetch_add(1, std::memory_order_relaxed);
+        e->outPeak.store(0.0f, std::memory_order_relaxed);   // 仪表不显示陈旧值
+        // write to the real device：全零
+        for (UInt32 b = 0; b < outOutputData->mNumberBuffers; ++b)
+            std::memset(outOutputData->mBuffers[b].mData, 0,
+                        outOutputData->mBuffers[b].mDataByteSize);
+        return noErr;
+    }
+    e->gated.store(false, std::memory_order_relaxed);
+
+    // ---- 抖动缓冲：攒够再拉（零缓冲垫 = 每次抖动都变成补零 = 嗒嗒声）----
+    if (!e->outPrimed.load(std::memory_order_relaxed)) {
+        const size_t lvl = e->rb.level();
+        if (lvl < kPrefillFrames) {
+            e->primeWaits.fetch_add(1, std::memory_order_relaxed);
+            for (UInt32 b = 0; b < outOutputData->mNumberBuffers; ++b)
+                std::memset(outOutputData->mBuffers[b].mData, 0,
+                            outOutputData->mBuffers[b].mDataByteSize);
+            e->outCB.fetch_add(1, std::memory_order_relaxed);
+            return noErr;
+        }
+        e->outPrimed.store(true, std::memory_order_relaxed);
+        peq_dbg("[peq] output primed: %zu frames (~%.1f ms)", lvl, (double)lvl * 1000.0 / kVirtualRate);
+        fprintf(stderr, "[peq] jitter buffer primed: %zu frames (~%.1f ms)\n", lvl,
+                (double)lvl * 1000.0 / kVirtualRate);
+    }
 
     // debug: 输出读取路径二选一——有 converter 走 SRC（rb 192k -> target），无则直读（降级）
     {
         std::lock_guard<std::mutex> lk(e->convMx);
         if (e->conv) {
-            ConvCtx ctx{&e->rb};
+            ConvCtx ctx{&e->rb, e};
             UInt32 packets = nFrames;
             AudioBufferList convOut;
             convOut.mNumberBuffers = 1;
@@ -340,6 +490,21 @@ static OSStatus outputDeviceProc(AudioObjectID /*inDevice*/, const AudioTimeStam
         }
     }
     e->outCB.fetch_add(1, std::memory_order_relaxed);
+    {   // 水位采样（CAS 无锁，避免在实时线程加锁）
+        const size_t lvl = e->rb.level();
+        size_t cur = e->rbMin.load(std::memory_order_relaxed);
+        while (lvl < cur && !e->rbMin.compare_exchange_weak(cur, lvl, std::memory_order_relaxed)) {}
+        cur = e->rbMax.load(std::memory_order_relaxed);
+        while (lvl > cur && !e->rbMax.compare_exchange_weak(cur, lvl, std::memory_order_relaxed)) {}
+        if (e->outPrimed.load(std::memory_order_relaxed) && lvl < kPrefillLowWater)
+            e->lowWaterHits.fetch_add(1, std::memory_order_relaxed);
+        // 水位 EMA（alpha = 1/1024，tau ≈ 11.4ms×1024 ≈ 11.7 s）：
+        // 必须在这里算——主循环 200 ms 采样会与输出回调（~11.4 ms）混叠，读数系统性偏高，
+        // 控制器会误判"还在死区内"而不纠偏（实测过：eps 一直 0、缓冲垫一路掉）。
+        double ema = e->levelEma.load(std::memory_order_relaxed);
+        ema += ((double)lvl - ema) * (1.0 / 1024.0);
+        e->levelEma.store(ema, std::memory_order_relaxed);
+    }
 
     e->peq[0].processInterleaved(tmp.data(), nFrames, kChannels);
 
@@ -363,29 +528,6 @@ static OSStatus outputDeviceProc(AudioObjectID /*inDevice*/, const AudioTimeStam
         }
     }
 
-    // hot-reload config ~1x per second
-    if (++e->reloadTick >= 20) {
-        e->reloadTick = 0;
-        struct stat st{};
-        // debug: 热加载检查（探针只在 mtime 变化时打，正常时静默）
-        const int stR = stat(e->confPath.c_str(), &st);
-        const bool mtimeChanged = (stR == 0 && st.st_mtime != e->confMtime);
-        if (mtimeChanged)
-            peq_dbg("reload: mtime changed %lld -> %lld",   // debug
-                    (long long)e->confMtime, (long long)st.st_mtime);
-        if (mtimeChanged) {
-            e->confMtime = st.st_mtime;
-            peq_dbg("reload: loadConfig begin");   // debug
-            if (auto cfg = loadConfig(e->confPath.c_str(), (int)deviceSampleRate(e->virtualDev))) {
-                peq_dbg("reload: loadConfig OK");   // debug
-                for (auto& p : e->peq) p.prepare(cfg, kChannels);
-                e->setCfg(cfg);
-                peq_dbg("[peq] config reloaded (L=%zu R=%zu lr=%d preamp=%.1f/%.1f bypass=%d)",cfg->bands[0].size(), cfg->bands[1].size(), (int)cfg->lrMode, cfg->preampDb[0], cfg->preampDb[1], (int)cfg->bypass);
-                if (!cfg->outputName.empty() && cfg->outputName != e->curOutputName)
-                    e->rebindOutput.store(true);   // 主循环里热切换（不在 IO 线程动设备）
-            }
-        }
-    }
     return noErr;
 }
 
@@ -479,6 +621,7 @@ static void rebindToDevice(Engine& e, AudioDeviceID nd) {
 
     if (ok) {
         e.curOutputName = deviceName(e.realDev);
+        e.lastRebindAt.store(time(NULL));   // 抑制窗：rebind 完成后 3 s 内不做失联判定（防乒乓）
         writeEngineStatus(e, (Float64)kVirtualRate, rRate);
         peq_dbg("rebind DONE: '%s' @ %.0f Hz", deviceName(e.realDev).c_str(), rRate);   // debug
         peq_dbg("[peq] output now '%s' @ %.0f Hz", deviceName(e.realDev).c_str(), rRate);
@@ -530,6 +673,64 @@ static void fallbackOutputDevice(Engine& e) {
     }
     peq_dbg("[peq] output device lost, falling back to '%s'", deviceName(nd).c_str());
     rebindToDevice(e, nd);
+}
+
+// 输入侧重绑定：虚拟设备（VfdPEQ 2ch）在 coreaudiod 重启 / 驱动重载 / 睡眠唤醒后
+// **id 会变**（名字不变）。不处理的话：输入 IOProc 挂在旧 id 上 ⇒ 引擎彻底没输入，
+// 屏一片空白、也没声音——而所有外部征兆都是“看起来还在跑”。
+// 同时必须重新对齐虚拟设备的标称采样率：重启后它会回到默认值（48k），
+// 而引擎的 SRC / 环形缓冲都按 192k 写死 ⇒ 速率失配 = 变调 + underrun。
+static void rebindInput(Engine& e, AudioDeviceID nd) {
+    if (nd == kAudioObjectUnknown) return;
+    if (e.inProc) {
+        AudioDeviceStop(e.virtualDev, e.inProc);
+        AudioDeviceDestroyIOProcID(e.virtualDev, e.inProc);
+        e.inProc = nullptr;
+    }
+    e.virtualDev = nd;
+    e.rb.discard(e.rb.level());            // 时间线不连续：旧数据作废（否则恢复时要先吐历史静音）
+    {   std::lock_guard<std::mutex> lk(e.convMx);
+        if (e.conv) AudioConverterReset(e.conv); }
+    if (AudioDeviceCreateIOProcID(nd, inputProc, &e, &e.inProc) == noErr &&
+        AudioDeviceStart(nd, e.inProc) == noErr) {
+        const bool rateOk = alignVirtualRate(e, (Float64)kVirtualRate);
+        e.lastInputAudioMs.store(0, std::memory_order_relaxed);   // 重新计静音门控
+        e.outPrimed.store(false, std::memory_order_relaxed);
+        peq_dbg("[peq] input rebound: 'VfdPEQ 2ch' id=0x%x, 192k align %s", (unsigned)nd,
+                rateOk ? "ok" : "FAILED");
+        fprintf(stderr, "[peq] input rebound (id 0x%x), 192k align %s\n", (unsigned)nd,
+                rateOk ? "ok" : "FAILED");
+    } else {
+        peq_dbg("[peq] ERROR: input rebind failed on id=0x%x", (unsigned)nd);
+    }
+}
+
+// 每 2 s 拍校验一次「当前绑定是否还成立」。
+// 为什么不能只靠 devicesChanged 通知：睡眠唤醒 / coreaudiod 重启这类场景下，
+// 设备列表可能只是「同一台设备换了 id」——名字没变，失联检查看不见；
+// 而旧 id 上的 IOProc 已经是死的（声音没了但无人报错）。
+static void verifyBindings(Engine& e) {
+    // ① 输入侧：虚拟设备必须在，且 id / 名字与本地记录一致
+    {
+        const AudioDeviceID nd = findDeviceByName("VfdPEQ 2ch");
+        const std::string cur = (e.virtualDev != kAudioObjectUnknown) ? deviceName(e.virtualDev) : "";
+        if (nd != kAudioObjectUnknown && (nd != e.virtualDev || cur != "VfdPEQ 2ch")) {
+            peq_dbg("[peq] input id changed (0x%x -> 0x%x) -> rebind", (unsigned)e.virtualDev, (unsigned)nd);
+            rebindInput(e, nd);
+        }
+    }
+    // ② 输出侧：名字还在但 id 变了 ⇒ 按名字重绑；名字都没了 ⇒ 降级
+    if (e.realDev == kAudioObjectUnknown || e.curOutputName.empty()) return;
+    if (time(NULL) - e.lastRebindAt.load() < 3) return;   // 刚 rebind 过：给它 3 s 静默期
+    if (deviceName(e.realDev) == e.curOutputName) return;  // 一切正常
+    const AudioDeviceID nd = findDeviceByName(e.curOutputName);
+    if (nd != kAudioObjectUnknown) {
+        peq_dbg("[peq] output id changed -> rebind '%s'", e.curOutputName.c_str());
+        rebindToDevice(e, nd);
+    } else {
+        peq_dbg("[peq] output '%s' vanished -> fallback", e.curOutputName.c_str());
+        fallbackOutputDevice(e);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -627,6 +828,7 @@ int main(int argc, char** argv) {
     rebuildConverter(e, rRate);   // debug: 启动即建 SRC converter（目标 = 初始输出设备）
     e.setCfg(loadConfig(e.confPath.c_str(), (int)rRate));
     auto initCfg = e.getCfg();
+    if (initCfg) peq_dbg_set_enabled(initCfg->debugLogging);   // 默认关，由 conf 的 debug_logging 打开
     if (!initCfg) {
         peq_dbg("[peq] WARNING: %s not found, starting bypass (0 bands)", e.confPath.c_str());
         auto bypass = std::make_shared<PEQConfig>();
@@ -670,6 +872,7 @@ int main(int argc, char** argv) {
 
     // debug: main loop 0.2s tick — hot-reload + device management all here (non-RT thread)
     int hbCount = 0;
+    int verifyTick = 0;   // 绑定校验计数（每 10 拍 = 2 s，与心跳同拍）
     while (e.running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         // ① hot-reload config (IOProc 只置标志，重量级操作在此执行)
@@ -704,11 +907,31 @@ int main(int argc, char** argv) {
                 fallbackOutputDevice(e);
             }
         }
+        // ②.5 漂移控制（慢环）：把 rb 水位拉回 kPrefillFrames。
+        // 两套晶振实测 ~-45 ppm：不纠偏的话 25 ms 缓冲垫 8 分钟就被吃干 ⇒ 又回到补零嗒嗒声。
+        {
+            const double sm = e.levelEma.load(std::memory_order_relaxed);   // 音频线程维护，无偏
+            const double err = (double)kPrefillFrames - sm;
+            double eps = 0.0;
+            if (std::fabs(err) > kDriftDeadband) {               // 死区防抖
+                const double e2 = err - (err > 0 ? kDriftDeadband : -kDriftDeadband);
+                // ⚠️ 符号：重采样环的**平均产出率 = 1/(1+ε)**（宿主机仿真已验：
+                //    ε=+200ppm ⇒ 实际 -199ppm，ε=-200ppm ⇒ +201ppm）。
+                //    所以"篮子浅了要补帧" 必须用 ε<0 ⇒ 这里取负号。
+                eps = -e2 / (kVirtualRate * kDriftSettleSec);
+                eps = std::max(-kDriftMaxEps, std::min(kDriftMaxEps, eps));
+            }
+            e.driftEps.store(eps, std::memory_order_relaxed);
+        }
         // ③ rebind（conf 的 output_name 变化 → 引擎热切换输出设备）
         if (e.rebindOutput.exchange(false)) rebindOutputDevice(e);
+        // ④ 每 2 s 拍校验绑定是否还成立（睡眠唤醒 / coreaudiod 重启 / 同名字新 id）
+        if (++verifyTick % 10 == 0) verifyBindings(e);
         // ④ heartbeat（每 10 拍 = 2s 一条）+ stats
         if (++hbCount % 10 != 0) continue;
         static uint64_t lastIn = 0, lastInF = 0, lastOutU = 0, lastOutCB = 0;
+        static bool rbInit = false;
+        if (!rbInit) { rbInit = true; e.rbMin.store(SIZE_MAX); }
         uint64_t inCB   = e.inCB.load();
         uint64_t inF    = e.inFramesGot.load();
         uint64_t dropF  = e.inFramesDropped.load();
@@ -716,12 +939,25 @@ int main(int argc, char** argv) {
         uint64_t outCBn = e.outCB.load();
         float inPk      = e.inPeak.exchange(0.0f, std::memory_order_relaxed);
         float outPk     = e.outPeak.exchange(0.0f, std::memory_order_relaxed);
-        peq_dbg("hb: inCB=%llu(+%llu) drop=%llu underrun=%llu(+%llu) | outCB=%llu(+%llu) peak: in=%.4f out=%.4f",
+        // 隐藏欠载 + rb 水位（心跳窗口内）：starve 是"内容被补零"的真凶指标
+        const uint64_t starveF = e.convStarvedFrames.load();
+        static uint64_t lastStarve = 0;
+        const size_t rbLo = e.rbMin.exchange(SIZE_MAX), rbHi = e.rbMax.exchange(0);
+        e.rbMin.store(SIZE_MAX);
+        peq_dbg("hb: inCB=%llu(+%llu) drop=%llu underrun=%llu(+%llu) starve=%llu(+%llu) rb[%lld..%lld] primed=%d primeWait=%llu low=%llu eps=%+.1fppm gated=%llu | outCB=%llu(+%llu) peak: in=%.4f out=%.4f",
                 (unsigned long long)inCB, (unsigned long long)(inCB - lastIn),
                 (unsigned long long)dropF,
                 (unsigned long long)outU, (unsigned long long)(outU - lastOutU),
+                (unsigned long long)starveF, (unsigned long long)(starveF - lastStarve),
+                (long long)(rbLo == SIZE_MAX ? 0 : rbLo), (long long)rbHi,
+                (int)e.outPrimed.load(std::memory_order_relaxed),
+                (unsigned long long)e.primeWaits.load(),
+                (unsigned long long)e.lowWaterHits.load(),
+                e.driftEps.load() * 1e6,
+                (unsigned long long)e.outGatedCb.load(),
                 (unsigned long long)outCBn, (unsigned long long)(outCBn - lastOutCB),
                 inPk, outPk);
+        lastStarve = starveF;
         lastIn = inCB; lastInF = inF; lastOutU = outU; lastOutCB = outCBn;
     }
 

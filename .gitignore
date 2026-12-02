@@ -8,4 +8,5 @@ gui/build
 *.log
 *.app
 *.dmg
-
+# 出厂预设配置（打包首启种子，必须入库）
+!assets/vfdpeq-default.conf

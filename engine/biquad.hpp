@@ -19,6 +19,7 @@ struct PEQConfig {
     bool     lrMode     = false;   // true = L/R 声道独立 EQ；false = L=R
     float    preampDb[2] = {0, 0}; // per-channel preamp（L=R 时只用 [0]）
     std::string outputName;          // 真实输出设备名（空 = 交互选择；变化触发热切换）
+    int      debugLogging = 0;      // 调试日志总开关（与 GUI 共用 conf 的 debug_logging 字段）
     std::vector<BandParams> bands[2]; // [0]=L，[1]=R（lrMode 时有效）
 };
 

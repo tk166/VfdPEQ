@@ -58,6 +58,21 @@ public:
         return n;
     }
 
+    // 只推进读指针、不拷贝样本（静音门控期间把 rb 抽干用）
+    size_t discard(size_t frames) {
+        size_t n = 0;
+        while (n < frames) {
+            size_t tail = tail_.load(std::memory_order_relaxed);
+            size_t head = head_.load(std::memory_order_acquire);
+            size_t avail = head - tail;
+            if (avail == 0) break;
+            const size_t chunk = std::min(frames - n, avail);
+            tail_.store(tail + chunk, std::memory_order_release);
+            n += chunk;
+        }
+        return n;
+    }
+
 private:
     size_t              cap_, ch_;
     std::vector<float>  buf_;

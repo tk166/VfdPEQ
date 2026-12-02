@@ -5,7 +5,7 @@
 
 ![UI](assets/peq-gui.png)
 
-> 装一次虚拟声卡，之后所有应用的声音都会经过一个 10 段 EQ 再送到你的扬声器/耳机。
+> 装一次虚拟声卡，之后所有应用的声音都会经过一个 13 段 EQ（默认开前 10 段）再送到你的扬声器/耳机。
 > 屏幕上有一块荧光点阵屏（VFD 风格）实时显示频谱、声量和频响曲线，包含完整丰富的即时交互体验
 
 
@@ -21,7 +21,7 @@
 
 - **左键图标**：打开/隐藏 EQ 窗口
 - **右键图标**：Core 开关 / 设备切换 / Launch at Login / About / Quit
-- **窗口内**：10 段 EQ 全参数拖拽调节，双击输入精确值，频响曲线实时预览
+- **窗口内**：13 段 EQ 全参数拖拽调节（默认只开前 10 段，后 3 段可自行启用），双击输入精确值，频响曲线实时预览
 
 详细操作说明见 [doc/USAGE01.md](doc/USAGE01.md)。
 
@@ -32,7 +32,7 @@
 cd driver  && make
 cd engine  && make
 cd gui     && make
-./package.sh --build 0.2.1   # 或 ./package.sh 0.2.1（使用现有产物）
+./package.sh --build 0.3.0   # 或 ./package.sh 0.3.0（使用现有产物）
 ```
 
 ## 卸载
@@ -58,13 +58,13 @@ sequenceDiagram
     GUI->>E: NSTask 启动 (argv[1] = conf)
     E->>D: 打开虚拟设备，采集 2ch @192 kHz
     D-->>E: PCM 流
-    E->>E: ring → SRC → 10-band biquad EQ
+    E->>E: ring → SRC → 13-band biquad EQ (10 enabled by default)
     E->>U: 输出到目标设备
     GUI->>E: LaunchAgent 看护（崩溃重启）
 ```
 
 - **驱动**：基于 [BlackHole](https://github.com/ExistentialAudio/BlackHole) (GPL-3.0)，固定 192kHz 采样率
-- **引擎**：采集 → ring buffer → 10-band biquad → Core Audio SRC → 输出设备
+- **引擎**：采集 → ring buffer → 13-band biquad → Core Audio SRC → 输出设备
 - **GUI**：ImGui + Metal，VFD 点阵风格渲染引擎（7 种荧光配色主题）
 
 ## License

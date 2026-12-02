@@ -14,7 +14,9 @@
 
 static volatile int peq_dbg_fd = -1;   // volatile: 阻断编译器对 fd 状态的跨函数消除（O2 下会吞掉整条日志链）
 static const char* peq_dbg_tag = "APP";
-static volatile int peq_dbg_enabled = 1;   // debug: 0 = 日志丢弃（运行时开关，conf 的 debug_logging 字段驱动）
+// ⚠️ 默认 **关**：常驻的 GUI/引擎每秒都有心跳日志（写盘 ⇒ 磁盘唤醒 ⇒ 能耗评分），
+//    正常使用不需要它。要开就在 About 里勾（conf 的 debug_logging 字段，默认 0）。
+static volatile int peq_dbg_enabled = 0;
 
 // 初始化：tag 为组件标签（GUI / ENG / DRV）
 // 路径优先级：编译期宏 PEQ_DEBUG_LOG_PATH（驱动用——helper 进程 HOME=/var/root，

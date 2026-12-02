@@ -59,6 +59,20 @@ inline std::shared_ptr<const PEQConfig> loadConfig(const char* path, int sampleR
             cfg->outputName = s;
             continue;
         }
+        if (strncmp(line, "debug_logging", 13) == 0) {
+            // 调试日志开关（与 GUI 同一字段）：默认关，避免常驻进程每秒写盘
+            int v = 0;
+            if (sscanf(line + 13, "%d", &v) == 1) cfg->debugLogging = (v != 0) ? 1 : 0;
+            continue;
+        }
+        if (strncmp(line, "restore_name", 12) == 0) {
+            // 「掉线前设备」——由 GUI 维护（它是 conf 的唯一写者）。
+            // 引擎侧必须**显式跳过**：否则这行会落到下面的 band 解析里（设备名若碰巧
+            // 能被 %lf 解析成 3 个数就会被当成一条 biquad）。
+            // 恢复动作不在这里做：GUI 把 output_name 改回旧设备后，走已有的
+            // "conf 变化 ⇒ rebindOutput" 热切换链路。
+            continue;
+        }
         if (strncmp(line, "channel", 7) == 0) {
             char side[8] = "";
             if (sscanf(line + 7, "%7s", side) == 1) cur = (side[0] == 'R' || side[0] == 'r') ? 1 : 0;

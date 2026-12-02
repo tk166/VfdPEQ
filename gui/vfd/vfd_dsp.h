@@ -124,6 +124,9 @@ struct Config {
     // 全档每帧都算 = 最灵动，代价是每帧 ~4-9ms（12fps 下占一个核的 5~11%），
     // 在 PC 上无所谓；将来跑 MCU 再打开或加大 minFftOrder。
     bool stageStagger = false;
+    // 错开刷新的**最大**除数（1/2/4/…）：只允许最慢档隔 maxStaggerDivisor 帧刷一次。
+    // 默认 4 = 30 fps 下最慢档 7.5 次/秒（133 ms 一拍）——低频柱体不至于"半秒跳一下"。
+    int maxStaggerDivisor = 4;
     int displayColumns = 122;           // 显示列数：用来算"一列多宽"，据此给每个频段选档
     int minFftOrder = 11;               // 2048
     int maxFftOrder = 19;               // 524288（阶梯上限）
@@ -183,7 +186,9 @@ public:
             s.frame.assign((size_t)s.n, 0.0f);
             s.mags.assign((size_t)s.bins, 0.0f);
             // 错开刷新只对"算不动"的场合有意义（见 Config::stageStagger 的注释）
-            s.divisor = cfg_.stageStagger ? (1 << (int)st_.size()) : 1;
+            s.divisor = cfg_.stageStagger
+                           ? std::min(1 << (int)st_.size(), std::max(1, cfg_.maxStaggerDivisor))
+                           : 1;
             st_.push_back(std::move(s));
         }
 
@@ -393,6 +398,34 @@ public:
     const float* bands() const { return bands_.data(); }
     const float* peaks() const { return peaks_.data(); }
 
+    // 静音/无数据时的"空转拍"：**只做回落**，一次 FFT 都不做。
+    // 之前 GUI 用"补静音样本"维持回落，于是没声音时仍然照跑全部档位的 FFT
+    // （192 kHz 下最大档 262144 点 × 60 fps ⇒ 白烧 ~38% 单核）。
+    void idle(double dtSeconds) {
+        const double dt = std::max(0.0, dtSeconds);
+        const double span = cfg_.dbMax - cfg_.dbMin;
+        if (nBands_ <= 0 || span <= 1e-9) return;
+        const float fall = (float)(cfg_.releaseDbPerSec * dt / span);
+        const float pfall = (float)(cfg_.peakReleaseDbPerSec * dt / span);
+        for (int b = 0; b < nBands_; ++b) {
+            bands_[(size_t)b] = std::max(0.0f, bands_[(size_t)b] - fall);
+            peaks_[(size_t)b] = std::max(0.0f, peaks_[(size_t)b] - pfall);
+            dtAccum_[(size_t)b] = 0.0;
+        }
+        // 丢掉旧样本：恢复播放时不要拿"上一段音频"再算一帧
+        ringPos_ = 0;
+        ringFill_ = 0;
+    }
+
+    // 回落动画是否还在走（柱体或峰值帽未落地板）。
+    // 用途：静音时 UI 到底能不能停画。**别用固定时长猜**：柱体 55 dB/s（~1.4 s）、
+    // 峰值帽 21 dB/s（~3.7 s），两者差一倍多；靠固定 1.6 s 就会"卡在最后一帧"。
+    bool settling(float eps = 1e-4f) const {
+        for (int b = 0; b < nBands_; ++b)
+            if (bands_[(size_t)b] > eps || peaks_[(size_t)b] > eps) return true;
+        return false;
+    }
+
 private:
     struct BandOwner {
         int band = 0;
@@ -576,6 +609,12 @@ public:
 
     const float* vuNorm() const { return vuNorm_.data(); }
     const float* peakNorm() const { return peakNorm_.data(); }
+    // 回落动画是否还在走（VU 条 / 峰值帽未落地板）——静音时 UI 门控用它
+    bool settling(float eps = 1e-3f) const {
+        for (int c = 0; c < nCh_; ++c)
+            if (vuNorm_[(size_t)c] > eps || peakNorm_[(size_t)c] > eps) return true;
+        return false;
+    }
     double vuDb(int c) const { return linToDb(std::sqrt(power_[(size_t)c])); }
     double peakDb(int c) const { return linToDb(peakLin_[(size_t)c]); }
 
