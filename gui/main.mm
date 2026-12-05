@@ -3104,10 +3104,29 @@ static void guiInstallHousekeeping() {
 //   ① LaunchAgent 里写死环境变量 VFD_START_HIDDEN=1（只影响自启，手动启动不受影响）；
 //   ② 命令行任意位置带 --hidden（方便手动复现；注意 argv[1] 已被当 conf 路径用，所以不能占用它）。
 static bool startHiddenRequested(int argc, const char** argv) {
+    // ① 显式开关（LaunchAgent 的 EnvironmentVariables / 手动 --hidden）
     const char* env = getenv("VFD_START_HIDDEN");
     if (env && env[0] && strcmp(env, "0") != 0) return true;
     for (int i = 1; i < argc; ++i)
         if (argv[i] && strcmp(argv[i], "--hidden") == 0) return true;
+
+    // ② 问 launchd：`launchctl list <label>` 的 PID 如果就是我自己，说明这次是被登录项拉起来的。
+    //    为什么必须这样：老用户的 LaunchAgent plist 是旧代码写的、里面没有 VFD_START_HIDDEN，
+    //    而重写 plist 需要提权（一次密码）。靠 plist 内容判断 ⇒ 老用户永远不生效（实测）。
+    //    读自己的 job 不需要任何权限。
+    FILE* p = popen("/bin/launchctl list dev.vfdpeq.gui 2>/dev/null", "r");
+    if (p) {
+        char line[256] = {0};
+        const bool got = (fgets(line, sizeof(line), p) != nullptr);
+        pclose(p);
+        if (got) {
+            long pid = strtol(line, nullptr, 10);      // 首列是 PID（未运行时是 "-"）
+            if (pid > 0 && pid == (long)getpid()) {
+                fprintf(stderr, "[gui] launched by launchd (login item) -> start hidden\n");
+                return true;
+            }
+        }
+    }
     return false;
 }
 
